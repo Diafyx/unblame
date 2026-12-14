@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["xtask"]
+
+# Shared by every crate. This is the only place the version is set.
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+# The oldest Rust that can build unblame. Raise it only when we need to.
+rust-version = "1.100"
+license = "Apache-2.0"
+authors = ["The unblame authors"]
+repository = "https://github.com/Diafyx/unblame"
+
+[workspace.lints.rust]
+# No crate needs unsafe code yet. When one does, only that crate allows it.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+# The pedantic group as warnings, which `cargo xtask lint` turns into errors.
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "deny"

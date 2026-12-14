@@ -11,3 +11,6 @@
 *.pdf binary
 *.zip binary
 *.jar binary
+
+# Generated files: GitHub collapses them in pull request diffs.
+Cargo.lock linguist-generated

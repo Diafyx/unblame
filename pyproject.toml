@@ -1,0 +1,17 @@
+# unblame has no Python code. This file only pins the tools that check spelling
+# and the GitHub workflows. `cargo xtask` runs them through uv, the same way on
+# every machine and in CI. None of them is part of what we build or ship.
+[project]
+name = "unblame-lint-tools"
+version = "0"
+requires-python = ">=3.12"
+
+[dependency-groups]
+lint = [
+    "actionlint-py==1.7.12.25",
+    "typos==1.53.0",
+    "zizmor==1.33.1",
+]
+
+[tool.uv]
+package = false

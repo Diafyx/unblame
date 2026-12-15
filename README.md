@@ -14,6 +14,10 @@ Every part is written in Rust with no outside packages.
 
 Pre-alpha. There is no usable code or release yet. Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).
 
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send a change. Report security issues privately, as [SECURITY.md](SECURITY.md) explains.
+
 ## License
 
 unblame is licensed under the [Apache License, Version 2.0](LICENSE).

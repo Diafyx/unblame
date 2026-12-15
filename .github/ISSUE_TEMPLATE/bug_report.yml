@@ -1,0 +1,73 @@
+name: Bug report
+description: unblame does not work as documented.
+type: Bug
+labels: ["type/bug", "status/triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search the open issues first.
+        **Do not report security issues here.** Report them privately, as [SECURITY.md](https://github.com/Diafyx/unblame/blob/main/SECURITY.md) explains.
+        **Do not paste recorded traffic that holds passwords, tokens or personal data.** Remove them first.
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What went wrong. Paste any error message in full.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The smallest steps or code that show the bug. Steps that run as is help most. Put code between lines of three backticks.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What you expected to happen instead.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: unblame version or commit
+      placeholder: "0.1.0 or 1a2b3c4"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      options:
+        - Recording traffic
+        - Replaying traffic
+        - Testing suspects and the report
+        - HTTP library
+        - The demo shop
+        - Build tool or CI
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and Rust version.
+      placeholder: "Ubuntu 24.04, Rust 1.100.1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Logs or other context
+      description: Anything else that helps, such as the number of services or the size of the recording.

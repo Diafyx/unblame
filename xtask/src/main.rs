@@ -3,6 +3,9 @@
 //! `cargo xtask check` runs every check a pull request needs. CI calls the
 //! same commands, so local runs and CI cannot drift apart.
 
+mod filters;
+mod select;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,8 +18,8 @@ struct Task {
     run: fn(&Path) -> Result<(), String>,
 }
 
-/// Every command except `check`, which runs all of these in this order.
-const TASKS: &[Task] = &[
+/// The commands that `check` runs, in this order.
+const CHECKS: &[Task] = &[
     Task {
         name: "fmt",
         about: "Check formatting",
@@ -52,6 +55,38 @@ const TASKS: &[Task] = &[
         about: "Check that no outside package is used",
         run: deps,
     },
+    Task {
+        name: "filters",
+        about: "Check that every tracked file matches a CI path group",
+        run: filters::check,
+    },
+    Task {
+        name: "typos",
+        about: "Check spelling",
+        run: |root| uv_tool(root, &["typos"]),
+    },
+    Task {
+        name: "workflows",
+        about: "Check the GitHub workflows (actionlint and zizmor)",
+        run: |root| {
+            uv_tool(root, &["actionlint"])?;
+            uv_tool(root, &["zizmor", ".github"])
+        },
+    },
+];
+
+/// The commands that `check` does not run.
+const OTHERS: &[Task] = &[
+    Task {
+        name: "msrv",
+        about: "Run the tests with the oldest supported Rust",
+        run: msrv,
+    },
+    Task {
+        name: "ci-select",
+        about: "Pick the CI jobs to run (only for CI)",
+        run: select::run,
+    },
 ];
 
 fn main() -> ExitCode {
@@ -63,7 +98,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("check") => check(&root),
-        Some(name) => match TASKS.iter().find(|task| task.name == name) {
+        Some(name) => match CHECKS.iter().chain(OTHERS).find(|task| task.name == name) {
             Some(task) => (task.run)(&root),
             None => Err(format!(
                 "unknown command `{name}`. Run `cargo xtask help` to list the commands."
@@ -83,14 +118,19 @@ fn help() {
     println!("Usage: cargo xtask <command>");
     println!();
     println!("Commands:");
-    println!("  check  Run every command below, in order");
-    for task in TASKS {
-        println!("  {:<5}  {}", task.name, task.about);
+    println!("  check      Run these, in order:");
+    for task in CHECKS {
+        println!("  {:<9}  {}", task.name, task.about);
+    }
+    println!();
+    println!("Other commands:");
+    for task in OTHERS {
+        println!("  {:<9}  {}", task.name, task.about);
     }
 }
 
 fn check(root: &Path) -> Result<(), String> {
-    for task in TASKS {
+    for task in CHECKS {
         println!("\n== {}", task.name);
         (task.run)(root)?;
     }
@@ -107,9 +147,7 @@ fn workspace_root() -> PathBuf {
 
 /// Fails if `Cargo.lock` lists a package from outside this repository.
 fn deps(root: &Path) -> Result<(), String> {
-    let path = root.join("Cargo.lock");
-    let lock = fs::read_to_string(&path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let lock = read_text(&root.join("Cargo.lock"))?;
     let outside = outside_packages(&lock);
     if outside.is_empty() {
         println!("No outside packages.");
@@ -137,22 +175,64 @@ fn outside_packages(lock: &str) -> Vec<&str> {
     outside
 }
 
+/// Runs `cargo xtask test` with the Rust version that `rust-version` names. It
+/// must be installed: `rustup toolchain install <version> --profile minimal`.
+fn msrv(root: &Path) -> Result<(), String> {
+    let manifest = read_text(&root.join("Cargo.toml"))?;
+    let version = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("rust-version = "))
+        .map(|value| value.trim_matches('"'))
+        .ok_or("rust-version is missing from the root Cargo.toml")?;
+    run(
+        root,
+        "rustup",
+        &["run", version, "cargo", "xtask", "test"],
+        &[],
+    )
+}
+
+/// Runs one of the lint tools that `pyproject.toml` and `uv.lock` pin. Without
+/// uv, the step is skipped on a developer machine and fails in CI.
+fn uv_tool(root: &Path, tool: &[&str]) -> Result<(), String> {
+    let found = Command::new("uv").arg("--version").output().is_ok();
+    if !found && env::var_os("CI").is_none() {
+        println!(
+            "Skipped, because uv is not installed. CI runs this step. \
+             To run it here, see https://docs.astral.sh/uv/getting-started/installation/"
+        );
+        return Ok(());
+    }
+    let mut args = vec!["run", "--locked", "--isolated", "--only-group", "lint"];
+    args.extend_from_slice(tool);
+    run(root, "uv", &args, &[])
+}
+
 /// Runs the cargo that started this program, so every step uses the same toolchain.
 fn cargo(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<(), String> {
     let program = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let line = format!("cargo {}", args.join(" "));
+    run(root, &program, args, envs)
+}
+
+fn run(root: &Path, program: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<(), String> {
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let line = format!("{name} {}", args.join(" "));
     println!("$ {line}");
     let status = Command::new(program)
         .args(args)
         .envs(envs.iter().copied())
         .current_dir(root)
         .status()
-        .map_err(|error| format!("could not start cargo: {error}"))?;
+        .map_err(|error| format!("could not start {name}: {error}"))?;
     if status.success() {
         Ok(())
     } else {
         Err(format!("`{line}` failed ({status})"))
     }
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|error| format!("could not read {}: {error}", path.display()))
 }
 
 #[cfg(test)]

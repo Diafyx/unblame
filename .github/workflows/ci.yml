@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # Every Monday, to notice when a new Rust or runner version breaks the build.
+  schedule:
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Incremental builds only help when the same files change again.
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+# Every job runs `cargo xtask` commands, the same ones a developer runs
+# locally. GitHub sets CI=true, so xtask fails if a tool is missing instead of
+# skipping the step. There is no cargo cache: unblame downloads no packages.
+jobs:
+  # Decides which jobs run. A pull request selects jobs by its changed paths
+  # (.github/filters.yml, mapped to jobs in xtask/src/select.rs). Every other
+  # event, and a pull request labelled ci:full, runs everything.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read # paths-filter lists the changed files; the labels step reads labels
+    outputs:
+      rust: ${{ steps.select.outputs.rust }}
+      allowed-skips: ${{ steps.select.outputs.allowed-skips }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: .github/filters.yml
+      # Read the labels now rather than from the event payload, so adding
+      # ci:full and re-running the workflow takes effect.
+      - id: labels
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: echo "labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name]')" >> "$GITHUB_OUTPUT"
+      # rustup is on every runner. With no name, it installs the toolchain
+      # that rust-toolchain.toml names, with its components.
+      - name: Install Rust
+        run: rustup toolchain install
+      - id: select
+        env:
+          CHANGED_GROUPS: ${{ steps.filter.outputs.changes || '[]' }}
+          PR_LABELS: ${{ steps.labels.outputs.labels || '[]' }}
+        run: cargo xtask ci-select
+
+  # Always runs: every check that does not depend on the Rust version.
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install Rust
+        run: rustup toolchain install
+      - run: cargo xtask fmt
+      - run: cargo xtask lint
+      - run: cargo xtask doc
+      - run: cargo xtask deps
+      - run: cargo xtask filters
+      - run: cargo xtask typos
+      # With GH_TOKEN set, zizmor also runs its online audits.
+      - run: cargo xtask workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # The tests on Linux, with the toolchain that rust-toolchain.toml names
+  # (stable) and with the oldest supported one (rust-version in Cargo.toml).
+  rust:
+    name: rust (${{ matrix.toolchain }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, msrv]
+    env:
+      TASK: ${{ matrix.toolchain == 'msrv' && 'msrv' || 'test' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install
+      - name: Install the oldest supported Rust
+        if: matrix.toolchain == 'msrv'
+        run: rustup toolchain install "$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" --profile minimal
+      - run: cargo xtask "$TASK"
+
+  # The single required check. It passes only if every job succeeded or was
+  # skipped because `changes` did not select it.
+  ci-gate:
+    name: ci-gate
+    if: always()
+    needs: [changes, lint, rust]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
+        with:
+          jobs: ${{ toJSON(needs) }}
+          allowed-skips: ${{ needs.changes.outputs.allowed-skips }}

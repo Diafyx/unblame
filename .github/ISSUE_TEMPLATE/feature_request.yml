@@ -1,0 +1,40 @@
+name: Feature request
+description: Suggest a new capability or an improvement.
+type: Feature
+labels: ["type/feature", "status/triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea. Please search the open issues first, and describe the problem before the solution.
+        For a question, use [Discussions](https://github.com/Diafyx/unblame/discussions) instead.
+        unblame uses no outside packages, so a request to add one will be declined. Describe what you need, and we can build it.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What you would like unblame to do. An example of the command or output you have in mind helps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you have tried.
+
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to open a pull request for this, after the approach is agreed.

@@ -23,7 +23,8 @@ const AREAS: &[&str] = &[
 /// The scope for dependency updates, which have no area of their own.
 const DEPS_SCOPE: &str = "deps";
 
-/// The headings of the pull request template, all required.
+/// The headings of the pull request template, all required. A test checks
+/// that `.github/PULL_REQUEST_TEMPLATE.md` has exactly these.
 const HEADINGS: &[&str] = &[
     "### What changes were proposed in this pull request?",
     "### Why are the changes needed?",
@@ -740,6 +741,24 @@ mod tests {
             ..good()
         };
         assert_one(&pr, "Restore the template heading \"### Checklist\"");
+    }
+
+    /// The real template has exactly the headings the check requires, so a
+    /// pull request that keeps the template passes.
+    #[test]
+    fn template_file_matches_headings() {
+        let template = include_str!("../../.github/PULL_REQUEST_TEMPLATE.md");
+        let found: Vec<&str> = template
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("### "))
+            .collect();
+        assert_eq!(found, HEADINGS);
+        let pr = PullRequest {
+            body: template.to_owned(),
+            ..good()
+        };
+        assert_eq!(check_template(&pr), Vec::<String>::new());
     }
 
     #[test]

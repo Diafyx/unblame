@@ -1,10 +1,13 @@
 //! Runs the real program and checks the story it tells.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
+use unblame_record::load;
 
 const DEMO: &str = env!("CARGO_BIN_EXE_unblame-demo");
 
@@ -47,6 +50,65 @@ fn every_order_works_before_the_updates_and_only_large_ones_fail_after() {
         };
         assert_eq!((status, message), expected, "{text}");
     }
+}
+
+#[test]
+fn the_recording_holds_every_call_and_changes_no_answer() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("story.unblame");
+    // It may be there from an earlier run.
+    let _ = fs::remove_file(&path);
+    let plain = Command::new(DEMO).output().unwrap();
+    let recorded = Command::new(DEMO)
+        .arg("record")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+
+    // The answers are the same. Only the last line is new.
+    let plain = String::from_utf8(plain.stdout).unwrap();
+    let recorded = String::from_utf8(recorded.stdout).unwrap();
+    let last = format!("  20 exchanges recorded in {}\n", path.display());
+    assert_eq!(recorded, plain + &last);
+
+    // Every call, in the order the requests arrived, with its order id.
+    let exchanges = load(&path).unwrap();
+    let calls: Vec<_> = exchanges
+        .iter()
+        .map(|exchange| {
+            let id = exchange.request.header("x-order-id").unwrap();
+            let status = exchange.reply.as_ref().unwrap().status;
+            (
+                id,
+                exchange.service.as_str(),
+                &*exchange.request.path,
+                status,
+            )
+        })
+        .collect();
+    let mut expected = Vec::new();
+    for id in ["1", "2", "3", "4", "5", "6"] {
+        let fails = id == "3" || id == "6";
+        expected.push((id, "shop", "/order", if fails { 502 } else { 200 }));
+        expected.push((id, "stock", "/reserve", 200));
+        expected.push((id, "payment", "/charge", if fails { 500 } else { 200 }));
+        if fails {
+            expected.push((id, "stock", "/release", 200));
+        }
+    }
+    assert_eq!(calls, expected);
+
+    // The program does not overwrite a recording.
+    let again = Command::new(DEMO)
+        .arg("record")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert_eq!(String::from_utf8(again.stdout).unwrap(), "");
+    let error = String::from_utf8(again.stderr).unwrap();
+    assert!(error.contains("could not create"), "{error}");
+    assert_eq!(load(&path).unwrap(), exchanges);
 }
 
 #[test]

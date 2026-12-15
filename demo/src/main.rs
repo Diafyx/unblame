@@ -13,6 +13,8 @@
 //!
 //! - `cargo run -p unblame-demo` plays the whole story: the same orders before
 //!   and after the updates. Each service runs as its own process.
+//! - `cargo run -p unblame-demo -- record <file>` also records the traffic after
+//!   the updates.
 //! - `cargo run -p unblame-demo -- stock v1` runs one service. It prints its
 //!   address, and stops when its standard input closes.
 
@@ -25,12 +27,14 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::TcpListener;
+use std::path::Path;
 use std::process::{self, ExitCode};
 use std::str::FromStr;
 use std::thread;
 use unblame_http::{Request, Response};
 
 const USAGE: &str = "usage: unblame-demo
+       unblame-demo record <file>
        unblame-demo stock <v1|v2>
        unblame-demo payment <v1|v2>
        unblame-demo shop <v1|v2> <stock address> <payment address>";
@@ -77,7 +81,8 @@ fn main() -> ExitCode {
 
 fn run(args: &[&str]) -> Result<(), Box<dyn Error>> {
     match *args {
-        [] => story::play()?,
+        [] => story::play(None)?,
+        ["record", file] => story::play(Some(Path::new(file)))?,
         ["stock", version] => {
             let stock = stock::Stock::new(version.parse()?);
             serve(move |request| stock.handle(request))?;

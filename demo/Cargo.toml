@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 unblame-http = { path = "../crates/http" }
+unblame-record = { path = "../crates/record" }
 
 [lints]
 workspace = true

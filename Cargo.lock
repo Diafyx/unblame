@@ -7,11 +7,19 @@ name = "unblame-demo"
 version = "0.0.0"
 dependencies = [
  "unblame-http",
+ "unblame-record",
 ]
 
 [[package]]
 name = "unblame-http"
 version = "0.0.0"
+
+[[package]]
+name = "unblame-record"
+version = "0.0.0"
+dependencies = [
+ "unblame-http",
+]
 
 [[package]]
 name = "xtask"

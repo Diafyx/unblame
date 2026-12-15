@@ -11,8 +11,6 @@
 //! in `GITHUB_OUTPUT`, and to standard output.
 
 use std::env;
-use std::fs::OpenOptions;
-use std::io::Write as _;
 use std::path::Path;
 
 /// Every group in `.github/filters.yml`. The filter guard checks that the
@@ -25,6 +23,9 @@ const SHARED: &[&str] = &["ci", "build"];
 /// The groups that select each job, besides the shared ones. The `lint` job
 /// always runs, so it is not listed.
 const JOBS: &[(&str, &[&str])] = &[("rust", &["rust"])];
+
+/// Jobs that run on every pull request and on no other event.
+const PR_ONLY: &[&str] = &["pr-size"];
 
 /// A pull request with this label runs every job.
 const FULL_LABEL: &str = "ci:full";
@@ -39,17 +40,10 @@ pub fn run(_root: &Path) -> Result<(), String> {
         .map_err(|e| format!("PR_LABELS: {e}"))?;
     let text = render(&select(&event, &groups, &labels)?);
     print!("{text}");
-    if let Some(path) = env::var_os("GITHUB_OUTPUT") {
-        OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .and_then(|mut file| file.write_all(text.as_bytes()))
-            .map_err(|e| format!("could not write GITHUB_OUTPUT: {e}"))?;
-    }
-    Ok(())
+    crate::append_env_file("GITHUB_OUTPUT", &text)
 }
 
-/// Returns, for every job in [`JOBS`], whether it runs.
+/// Returns, for every job in [`JOBS`] and [`PR_ONLY`], whether it runs.
 fn select(
     event: &str,
     groups: &[String],
@@ -59,10 +53,12 @@ fn select(
         return Err(format!("unknown filter group `{unknown}`"));
     }
     let hit = |names: &[&str]| groups.iter().any(|g| names.contains(&g.as_str()));
-    let run_all = event != "pull_request" || labels.iter().any(|l| l == FULL_LABEL) || hit(SHARED);
+    let is_pr = event == "pull_request";
+    let run_all = !is_pr || labels.iter().any(|l| l == FULL_LABEL) || hit(SHARED);
     Ok(JOBS
         .iter()
         .map(|&(job, trigger)| (job, run_all || hit(trigger)))
+        .chain(PR_ONLY.iter().map(|&job| (job, is_pr)))
         .collect())
 }
 
@@ -139,22 +135,23 @@ mod tests {
 
     #[test]
     fn pull_requests_run_the_jobs_of_their_groups() {
-        assert_eq!(jobs("pull_request", &["rust"], &[]), [("rust", true)]);
-        assert_eq!(
-            jobs("pull_request", &["docs", "repo"], &[]),
-            [("rust", false)]
-        );
-        assert_eq!(jobs("pull_request", &[], &[]), [("rust", false)]);
+        let pr = |groups| jobs("pull_request", groups, &[]);
+        assert_eq!(pr(&["rust"]), [("rust", true), ("pr-size", true)]);
+        assert_eq!(pr(&["docs", "repo"]), [("rust", false), ("pr-size", true)]);
+        assert_eq!(pr(&[]), [("rust", false), ("pr-size", true)]);
     }
 
     #[test]
     fn shared_groups_full_label_and_other_events_run_everything() {
-        let all = [("rust", true)];
+        let all = [("rust", true), ("pr-size", true)];
         assert_eq!(jobs("pull_request", &["ci"], &[]), all);
         assert_eq!(jobs("pull_request", &["build", "docs"], &[]), all);
         assert_eq!(jobs("pull_request", &["docs"], &["size/S", "ci:full"]), all);
-        assert_eq!(jobs("push", &[], &[]), all);
-        assert_eq!(jobs("schedule", &[], &[]), all);
+        // pr-size needs a pull request, so other events skip it.
+        let no_pr = [("rust", true), ("pr-size", false)];
+        assert_eq!(jobs("push", &[], &[]), no_pr);
+        assert_eq!(jobs("schedule", &[], &[]), no_pr);
+        assert_eq!(jobs("workflow_dispatch", &[], &[]), no_pr);
     }
 
     #[test]

@@ -152,7 +152,7 @@ Dependabot pull requests skip the branch, issue and template rules. Their titles
 
 To save time, CI picks jobs from the files you changed (see `.github/filters.yml`):
 
-- A change to Rust code in `crates/` runs the tests with stable Rust and with the oldest supported version.
+- A change to Rust code in `crates/` or `demo/` runs the tests with stable Rust and with the oldest supported version.
 - A change to the workflows or the build files runs every job.
 - The `lint` job always runs. The `pr-size` job runs on every pull request.
 

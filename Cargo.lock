@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "unblame-demo"
+version = "0.0.0"
+dependencies = [
+ "unblame-http",
+]
+
+[[package]]
 name = "unblame-http"
 version = "0.0.0"
 

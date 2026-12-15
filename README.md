@@ -12,7 +12,13 @@ Every part is written in Rust with no outside packages.
 
 ## Status
 
-Pre-alpha. There is no usable code or release yet. Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).
+Pre-alpha. There is no release yet, and unblame cannot find a cause yet. Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).
+
+What runs today is the small shop that unblame will be tested on. This command sends the same orders to it before and after three updates, and one of the updates breaks the large orders:
+
+```sh
+cargo run -p unblame-demo
+```
 
 ## Contributing
 

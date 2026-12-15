@@ -21,6 +21,7 @@ build:
   - '.gitattributes'
 rust:
   - 'crates/**'
+  - 'demo/**'
 docs:
   - '**/*.md'
   - 'docs/**'

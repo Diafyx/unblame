@@ -1,0 +1,181 @@
+//! Replays small recordings against services that run in the test.
+
+use std::io::{self, ErrorKind};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use unblame_http::{Request, Response};
+use unblame_record::Exchange;
+use unblame_replay::{Answer, Reply, failed, replay};
+
+/// Starts a service that answers with the path it was asked for, and `500`
+/// for `/broken`. Returns its address and the requests it gets.
+fn service() -> (SocketAddr, Receiver<Request>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, requests) = mpsc::channel();
+    thread::spawn(move || {
+        unblame_http::serve(&listener, move |request| {
+            let status = if request.path == "/broken" { 500 } else { 200 };
+            let response = Response::new(status, request.path.clone());
+            sender.send(request).unwrap();
+            response
+        })
+    });
+    (address, requests)
+}
+
+fn exchange(service: &str, start: u64, request: Request, reply: Reply) -> Exchange {
+    Exchange {
+        service: service.to_owned(),
+        start,
+        end: start + 1,
+        request,
+        reply,
+    }
+}
+
+fn answer(recorded: Reply, replayed: Reply) -> Answer {
+    Answer {
+        request: Request::new("GET", "/"),
+        recorded,
+        replayed,
+    }
+}
+
+#[test]
+fn only_the_customer_requests_are_sent_again_in_their_first_order() {
+    let (address, requests) = service();
+    let order = |path| Request::post(path, [0, 0xff]).with_header("X-Order-Id", "7");
+    let ok = |body: &str| Ok(Response::new(200, body));
+    // Not in order, and with a call between services in the middle.
+    let recording = [
+        exchange("shop", 6, order("/third"), ok("/third")),
+        exchange("shop", 0, order("/first"), ok("/first")),
+        exchange("stock", 1, order("/reserve"), ok("/reserve")),
+        exchange("shop", 4, order("/broken"), ok("/broken")),
+    ];
+    let answers = replay(&recording, "shop", address).unwrap();
+
+    let paths: Vec<_> = answers.iter().map(|answer| &*answer.request.path).collect();
+    assert_eq!(paths, ["/first", "/broken", "/third"]);
+    let differs: Vec<_> = answers.iter().map(Answer::differs).collect();
+    assert_eq!(differs, [false, true, false]);
+    assert_eq!(answers[1].recorded, ok("/broken"));
+    assert_eq!(answers[1].replayed, Ok(Response::new(500, "/broken")));
+
+    // The service got the same requests, and nothing else.
+    let host = address.to_string();
+    let sent: Vec<_> = requests.try_iter().collect();
+    let expected =
+        ["/first", "/broken", "/third"].map(|path| order(path).with_header("host", &host));
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn the_address_in_a_recorded_request_is_never_contacted() {
+    let (copy, copy_requests) = service();
+    // This stands for the real system that the recording was made on.
+    let real = TcpListener::bind("127.0.0.1:0").unwrap();
+    let old_host = real.local_addr().unwrap().to_string();
+    let request = Request::new("GET", "/stock").with_header("host", &old_host);
+    let reply = Ok(Response::new(200, "/stock"));
+    let recording = [exchange("shop", 0, request.clone(), reply)];
+
+    let answers = replay(&recording, "shop", copy).unwrap();
+    assert!(!answers[0].differs());
+    // Sent as it was recorded, with the old address still in it.
+    assert_eq!(copy_requests.try_iter().collect::<Vec<_>>(), [request]);
+    real.set_nonblocking(true).unwrap();
+    assert_eq!(real.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+#[test]
+fn a_replay_refuses_addresses_outside_this_machine() {
+    let request = Request::new("GET", "/");
+    let recording = [exchange("shop", 0, request, Ok(Response::new(200, "")))];
+    // These addresses are set aside for documentation, so nobody has them.
+    for address in ["192.0.2.1:80", "[2001:db8::1]:80", "0.0.0.0:80"] {
+        let error = replay(&recording, "shop", address.parse().unwrap()).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            format!("{address} is not on this machine")
+        );
+    }
+}
+
+#[test]
+fn a_recording_without_customer_requests_is_an_error() {
+    let (address, requests) = service();
+    let request = Request::new("GET", "/");
+    let recording = [exchange("stock", 0, request, Ok(Response::new(200, "/")))];
+    for recording in [&[][..], &recording] {
+        let error = replay(recording, "shop", address).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "the recording has no request to shop");
+    }
+    assert_eq!(requests.try_iter().count(), 0);
+}
+
+#[test]
+fn a_missing_reply_is_an_answer_and_the_replay_goes_on() -> io::Result<()> {
+    // Nothing listens on this port any more.
+    let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let request = Request::new("GET", "/");
+    let recording = [
+        exchange("shop", 0, request.clone(), Ok(Response::new(200, "/"))),
+        exchange("shop", 2, request, Err("connection reset".to_owned())),
+    ];
+    let answers = replay(&recording, "shop", address)?;
+    assert_eq!(answers.len(), 2);
+    assert!(answers.iter().all(|answer| failed(&answer.replayed)));
+    assert!(answers[0].differs());
+    // No reply then and no reply now, even if the reason is not the same.
+    assert_ne!(answers[1].recorded, answers[1].replayed);
+    assert!(!answers[1].differs());
+    Ok(())
+}
+
+#[test]
+fn replies_differ_in_status_body_or_headers() {
+    let reply = || Response::new(200, "fine").with_header("Set-Cookie", "a=1");
+    let recorded = || Ok(reply().with_header("Date", "Mon, 14 Dec 2026 10:00:00 GMT"));
+
+    // Another date, another order and other letter case mean nothing.
+    let same = Response::new(200, "fine")
+        .with_header("date", "Tue, 15 Dec 2026 11:11:11 GMT")
+        .with_header("set-cookie", "a=1");
+    assert!(!answer(recorded(), Ok(same)).differs());
+
+    for other in [
+        Response::new(201, "fine").with_header("Set-Cookie", "a=1"),
+        Response::new(200, "Fine").with_header("Set-Cookie", "a=1"),
+        Response::new(200, "fine").with_header("Set-Cookie", "A=1"),
+        Response::new(200, "fine"),
+        reply().with_header("Set-Cookie", "b=2"),
+    ] {
+        assert!(answer(recorded(), Ok(other.clone())).differs(), "{other:?}");
+    }
+    assert!(answer(recorded(), Err("timed out".to_owned())).differs());
+    assert!(answer(Err("timed out".to_owned()), recorded()).differs());
+
+    // Two headers with one name are read in order.
+    let cookies = |one, two| {
+        Ok(Response::new(200, "")
+            .with_header("set-cookie", one)
+            .with_header("set-cookie", two))
+    };
+    assert!(answer(cookies("a=1", "a=2"), cookies("a=2", "a=1")).differs());
+}
+
+#[test]
+fn only_a_server_error_or_no_reply_is_a_failure() {
+    for (status, expected) in [(200, false), (302, false), (409, false), (499, false)]
+        .into_iter()
+        .chain([(500, true), (502, true), (599, true)])
+    {
+        assert_eq!(failed(&Ok(Response::new(status, ""))), expected, "{status}");
+    }
+    assert!(failed(&Err("connection refused".to_owned())));
+}

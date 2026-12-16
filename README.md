@@ -20,6 +20,14 @@ What runs today is the small shop that unblame will be tested on. This command s
 cargo run -p unblame-demo
 ```
 
+It can also record the traffic between the services, in the [recording file format](crates/record/FORMAT.md):
+
+```sh
+cargo run -p unblame-demo -- record shop.unblame
+```
+
+A recording holds everything the services send each other, and nothing is hidden yet. Do not record real traffic.
+
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send a change. Report security issues privately, as [SECURITY.md](SECURITY.md) explains.

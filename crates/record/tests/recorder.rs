@@ -1,0 +1,164 @@
+//! Records real traffic to a real file and reads it back.
+
+use std::fs;
+use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::thread;
+use unblame_http::{Request, Response, send, serve};
+use unblame_record::{Problem, Recorder, load};
+
+/// A path for a new file. Each test uses its own name.
+fn path(name: &str) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    // It may be there from an earlier run.
+    let _ = fs::remove_file(&path);
+    path
+}
+
+fn start(handler: impl Fn(Request) -> Response + Send + Sync + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || serve(&listener, handler));
+    address
+}
+
+/// A service that sends back what it got, so any change on the way shows.
+fn echo(request: Request) -> Response {
+    let mut response = Response::new(418, request.body);
+    response.headers = request.headers;
+    response.with_header("target", &format!("{} {}", request.method, request.path))
+}
+
+#[test]
+fn the_caller_and_the_service_see_the_same_with_and_without_the_recorder() {
+    let path = path("same.unblame");
+    let direct = start(echo);
+    let recorder = Recorder::create(&path).unwrap();
+    let watched = recorder.watch("echo", direct).unwrap();
+
+    let request = Request::post("/a?b=c", [0, 1, 254, 255])
+        .with_header("host", "example")
+        .with_header("X-Twice", "1")
+        .with_header("x-twice", "2");
+    let reply = send(direct, &request).unwrap();
+    assert_eq!(send(watched, &request).unwrap(), reply);
+    assert_eq!(recorder.finish().unwrap(), 1);
+
+    let exchanges = load(&path).unwrap();
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(exchanges[0].service, "echo");
+    assert_eq!(exchanges[0].request, request);
+    assert_eq!(exchanges[0].reply, Ok(reply));
+}
+
+#[test]
+fn a_call_made_during_another_call_lies_inside_it() {
+    let path = path("nested.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let inner = recorder.watch("inner", start(echo)).unwrap();
+    let outer = start(move |request| send(inner, &request).unwrap());
+    let outer = recorder.watch("outer", outer).unwrap();
+    send(outer, &Request::new("GET", "/")).unwrap();
+    recorder.finish().unwrap();
+
+    let seen: Vec<_> = load(&path)
+        .unwrap()
+        .into_iter()
+        .map(|exchange| (exchange.service, exchange.start, exchange.end))
+        .collect();
+    assert_eq!(
+        seen,
+        [("outer".to_owned(), 0, 3), ("inner".to_owned(), 1, 2)]
+    );
+}
+
+#[test]
+fn many_callers_at_once_are_all_recorded() {
+    let path = path("many.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let address = recorder.watch("echo", start(echo)).unwrap();
+    thread::scope(|scope| {
+        for caller in 0..8 {
+            scope.spawn(move || {
+                for call in 0..10 {
+                    let body = format!("{caller}-{call}");
+                    let reply = send(address, &Request::post("/", body.clone())).unwrap();
+                    assert_eq!(reply.body_text(), Some(&*body));
+                }
+            });
+        }
+    });
+    assert_eq!(recorder.finish().unwrap(), 80);
+
+    let exchanges = load(&path).unwrap();
+    let mut bodies: Vec<_> = exchanges.iter().map(|e| &e.request.body).collect();
+    bodies.sort();
+    bodies.dedup();
+    assert_eq!(bodies.len(), 80);
+    // Every request and every reply has its own place in the order.
+    let mut times: Vec<_> = exchanges.iter().flat_map(|e| [e.start, e.end]).collect();
+    times.sort_unstable();
+    assert_eq!(times, (0..160).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_service_that_does_not_answer_is_recorded() {
+    let path = path("no-answer.unblame");
+    // Nothing listens on this address once the listener is dropped.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = listener.local_addr().unwrap();
+    drop(listener);
+
+    let recorder = Recorder::create(&path).unwrap();
+    let address = recorder.watch("gone", gone).unwrap();
+    let reply = send(address, &Request::new("GET", "/")).unwrap();
+    assert_eq!(reply, Response::new(502, "the service did not answer"));
+    recorder.finish().unwrap();
+    assert!(load(&path).unwrap()[0].reply.is_err());
+}
+
+#[test]
+fn traffic_after_the_end_passes_but_is_not_recorded() {
+    let path = path("after.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let address = recorder.watch("echo", start(echo)).unwrap();
+    assert_eq!(recorder.finish().unwrap(), 0);
+    let reply = send(address, &Request::new("GET", "/")).unwrap();
+    assert_eq!(reply.status, 418);
+    assert_eq!(load(&path).unwrap(), []);
+}
+
+#[test]
+fn a_recording_that_was_never_finished_is_cut_off() {
+    let path = path("not-finished.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let address = recorder.watch("echo", start(echo)).unwrap();
+    send(address, &Request::new("GET", "/")).unwrap();
+    drop(recorder);
+    let error = load(&path).unwrap_err();
+    assert!(matches!(error.problem, Problem::CutOff));
+    assert_eq!(error.complete.len(), 1);
+}
+
+#[test]
+fn a_recording_is_never_overwritten() {
+    let path = path("twice.unblame");
+    Recorder::create(&path).unwrap().finish().unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(Recorder::create(&path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+#[cfg(unix)]
+fn only_the_current_user_can_read_a_recording() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = path("private.unblame");
+    let _recorder = Recorder::create(&path).unwrap();
+    let mode = || fs::metadata(&path).unwrap().permissions().mode();
+    let created = mode();
+    // Setting the mode by hand must change nothing. Comparing like this also
+    // works on Windows drives in WSL, which show one mode for every file.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(created, mode());
+}

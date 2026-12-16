@@ -1,0 +1,196 @@
+//! Passes traffic through and writes it to a file.
+
+use crate::{Exchange, format};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use unblame_http::{Request, Response};
+
+/// Records the traffic of one or more services to one file.
+///
+/// Passing the traffic on always comes first. If the file cannot be written,
+/// for example because the disk is full, the services keep working, nothing
+/// more is recorded, and [`Recorder::finish`] returns the error.
+pub struct Recorder {
+    log: Arc<Log>,
+}
+
+impl Recorder {
+    /// Starts a new recording. On Unix, only the current user can read the
+    /// file, because recorded traffic can hold private data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file already exists, so a recording is never
+    /// overwritten by mistake, or if it cannot be created.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        file.write_all(&format::file_header())?;
+        Ok(Self::new(file))
+    }
+
+    fn new(file: File) -> Self {
+        Self {
+            log: Arc::new(Log {
+                clock: AtomicU64::new(0),
+                output: Mutex::new(Output {
+                    file: Some(file),
+                    count: 0,
+                    error: None,
+                }),
+            }),
+        }
+    }
+
+    /// Starts recording one service. Returns a new local address: callers use
+    /// it instead of `address`, and every request is passed on to `address`.
+    ///
+    /// A caller gets the service's own reply. If the service gives none, the
+    /// caller gets `502 Bad Gateway`, and the reason is recorded.
+    ///
+    /// The new address works until the program ends, even after
+    /// [`Recorder::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system gives no address or no thread.
+    pub fn watch(&self, service: &str, address: SocketAddr) -> io::Result<SocketAddr> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let new_address = listener.local_addr()?;
+        let log = Arc::clone(&self.log);
+        let service = service.to_owned();
+        thread::Builder::new()
+            .name(format!("record-{service}"))
+            .spawn(move || {
+                let handler_log = Arc::clone(&log);
+                let result = unblame_http::serve(&listener, move |request| {
+                    handler_log.pass_on(&service, address, request)
+                });
+                if let Err(error) = result {
+                    log.output().fail(error);
+                }
+            })?;
+        Ok(new_address)
+    }
+
+    /// Ends the recording and returns how many exchanges it holds. An exchange
+    /// that has no reply yet is not in the file.
+    ///
+    /// A recording that is never finished reads as cut off.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from writing the file or from a watched
+    /// address. The exchanges before it are in the file.
+    pub fn finish(self) -> io::Result<u64> {
+        let mut output = self.log.output();
+        if let Some(error) = output.error.take() {
+            return Err(error);
+        }
+        if let Some(mut file) = output.file.take() {
+            file.write_all(&format::end_record(output.count)?)?;
+            file.sync_all()?;
+        }
+        Ok(output.count)
+    }
+}
+
+/// What all the watched services share.
+struct Log {
+    /// Counts requests and replies, to keep their order.
+    clock: AtomicU64,
+    output: Mutex<Output>,
+}
+
+struct Output {
+    /// `None` once the recording is finished or has failed.
+    file: Option<File>,
+    /// How many exchanges are in the file.
+    count: u64,
+    /// Why the recording failed.
+    error: Option<io::Error>,
+}
+
+impl Log {
+    /// Sends a request to the service, records the exchange and returns the
+    /// reply. Writing comes before returning, so once a caller has its reply,
+    /// the exchange is in the file.
+    fn pass_on(&self, service: &str, address: SocketAddr, request: Request) -> Response {
+        let start = self.tick();
+        let reply = unblame_http::send(address, &request).map_err(|error| error.to_string());
+        let exchange = Exchange {
+            service: service.to_owned(),
+            start,
+            end: self.tick(),
+            request,
+            reply,
+        };
+        let record = format::exchange_record(&exchange);
+        self.output().write(record);
+        exchange
+            .reply
+            .unwrap_or_else(|_| Response::new(502, "the service did not answer"))
+    }
+
+    fn tick(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn output(&self) -> MutexGuard<'_, Output> {
+        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Output {
+    fn write(&mut self, record: io::Result<Vec<u8>>) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        // There is no buffer in between, so if this program is killed, the
+        // records it has written stay in the file.
+        match record.and_then(|record| file.write_all(&record)) {
+            Ok(()) => self.count += 1,
+            Err(error) => self.fail(error),
+        }
+    }
+
+    /// Stops recording. The last record may be half written, so nothing can
+    /// follow it.
+    fn fail(&mut self, error: io::Error) {
+        if self.file.take().is_some() {
+            self.error = Some(error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On Linux, every write to `/dev/full` fails as if the disk were full.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_disk_does_not_stop_the_traffic() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || unblame_http::serve(&listener, |_| Response::new(200, "fine")));
+
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let recorder = Recorder::new(full);
+        let address = recorder.watch("stock", address).unwrap();
+        for _ in 0..2 {
+            let reply = unblame_http::send(address, &Request::new("GET", "/")).unwrap();
+            assert_eq!(reply, Response::new(200, "fine"));
+        }
+        let error = recorder.finish().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    }
+}

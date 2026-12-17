@@ -1,7 +1,8 @@
 //! Records real traffic to a real file and reads it back.
 
 use std::fs;
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
 use unblame_http::{Request, Response, send, serve};
@@ -49,6 +50,71 @@ fn the_caller_and_the_service_see_the_same_with_and_without_the_recorder() {
     assert_eq!(exchanges[0].service, "echo");
     assert_eq!(exchanges[0].request, request);
     assert_eq!(exchanges[0].reply, Ok(reply));
+}
+
+/// Starts a service that gives every caller these bytes.
+fn start_raw(reply: &'static str) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            unblame_http::read_request(&mut BufReader::new(&stream)).unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    address
+}
+
+/// Sends bytes to an address and returns everything that comes back.
+fn send_raw(address: SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
+#[test]
+fn chunked_traffic_is_passed_on_and_recorded_in_one_piece() {
+    let path = path("chunked.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let service = start_raw(
+        "HTTP/1.1 100 Continue\r\n\r\n\
+         HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n4\r\n two\r\n0\r\n\r\n",
+    );
+    let reply = send_raw(
+        recorder.watch("files", service).unwrap(),
+        "PUT /a HTTP/1.1\r\nHost: files\r\nTransfer-Encoding: chunked\r\n\r\n\
+         2\r\nab\r\n1\r\nc\r\n0\r\n\r\n",
+    );
+    assert_eq!(
+        reply,
+        "HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\none two"
+    );
+    recorder.finish().unwrap();
+
+    let exchanges = load(&path).unwrap();
+    assert_eq!(exchanges.len(), 1);
+    let request = Request::new("PUT", "/a").with_header("Host", "files");
+    assert_eq!(exchanges[0].request, request.with_body("abc"));
+    assert_eq!(exchanges[0].reply, Ok(Response::new(200, "one two")));
+}
+
+#[test]
+fn a_reply_to_head_keeps_the_size_it_states() {
+    let path = path("head.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let service = start_raw("HTTP/1.1 200 OK\r\nContent-Length: 5000000000\r\n\r\n");
+    let address = recorder.watch("files", service).unwrap();
+    assert_eq!(
+        send_raw(address, "HEAD /large HTTP/1.1\r\nHost: files\r\n\r\n"),
+        "HTTP/1.1 200 OK\r\ncontent-length: 5000000000\r\nconnection: close\r\n\r\n"
+    );
+    recorder.finish().unwrap();
+
+    let reply = Response::new(200, "").with_header("Content-Length", "5000000000");
+    assert_eq!(load(&path).unwrap()[0].reply, Ok(reply));
 }
 
 #[test]

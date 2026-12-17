@@ -19,8 +19,13 @@
 //! - A client that sends one request and waits for the reply: [`send`].
 //!
 //! Every connection carries one request and one response, and then closes.
-//! There is no TLS, no keep-alive and no chunked body: a message with a
-//! `transfer-encoding` header is refused.
+//! There is no TLS and no keep-alive.
+//!
+//! Chunked bodies can be read but are never written. A sender uses them when
+//! it does not know the size of a body in advance: it sends pieces, each with
+//! its own size. The reader puts the pieces together, so a message that is
+//! passed on has the same body with a `content-length`. Header lines after the
+//! last piece, called trailers, are dropped.
 //!
 //! Input from the network is never trusted. Lines, headers and bodies have
 //! size limits, reads and writes time out, and malformed input is an error of
@@ -71,6 +76,9 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// over the limit gets `503 Service Unavailable` and is closed.
 pub const MAX_CONNECTIONS: usize = 256;
 
+/// The most interim responses, such as `100 Continue`, before the real one.
+const MAX_INTERIM: usize = 100;
+
 /// Header names and values, in order.
 type Headers = Vec<(String, String)>;
 
@@ -81,8 +89,9 @@ pub struct Request {
     pub method: String,
     /// The target, such as `/order?id=7`.
     pub path: String,
-    /// The headers, in order, with names as they were sent. `content-length`
-    /// and `connection` are never here: this library writes them itself.
+    /// The headers, in order, with names as they were sent. Those that belong
+    /// to one connection are never here, because this library writes its own:
+    /// `content-length`, `transfer-encoding` and `connection`.
     pub headers: Vec<(String, String)>,
     /// The body. Empty when there is none.
     pub body: Vec<u8>,
@@ -93,8 +102,11 @@ pub struct Request {
 pub struct Response {
     /// The status code, such as 200 or 404.
     pub status: u16,
-    /// The headers, in order, with names as they were sent. `content-length`
-    /// and `connection` are never here: this library writes them itself.
+    /// The headers, in order, with names as they were sent, without the ones
+    /// that [`Request::headers`] leaves out.
+    ///
+    /// A response that never has a body keeps its `content-length`. The reply
+    /// to a `HEAD` request uses it to say how large the body would be.
     pub headers: Vec<(String, String)>,
     /// The body. Empty when there is none.
     pub body: Vec<u8>,
@@ -265,25 +277,31 @@ fn caller_gave_up(error: &io::Error) -> bool {
 
 fn refuse(mut stream: TcpStream) -> io::Result<()> {
     set_timeouts(&stream)?;
-    write_response(&mut stream, &Response::new(503, "too many connections"))
+    // The request is not read, so its method is not known.
+    let response = Response::new(503, "too many connections");
+    write_response(&mut stream, &response, "GET")
 }
 
 fn answer(mut stream: TcpStream, handler: &(dyn Fn(Request) -> Response + Sync)) -> io::Result<()> {
     set_timeouts(&stream)?;
-    let response = match read_request(&mut BufReader::new(&stream)) {
-        Ok(request) => panic::catch_unwind(AssertUnwindSafe(|| handler(request)))
-            .unwrap_or_else(|_| Response::new(500, "the server failed to answer")),
+    let (method, response) = match read_request(&mut BufReader::new(&stream)) {
+        Ok(request) => (
+            request.method.clone(),
+            panic::catch_unwind(AssertUnwindSafe(|| handler(request)))
+                .unwrap_or_else(|_| Response::new(500, "the server failed to answer")),
+        ),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            Response::new(400, error.to_string())
+            ("GET".to_owned(), Response::new(400, error.to_string()))
         }
         Err(error) => return Err(error),
     };
     // A response is checked in full before any of it is written, so a bad
     // one can still be replaced.
-    match write_response(&mut stream, &response) {
+    match write_response(&mut stream, &response, &method) {
         Err(error) if error.kind() == io::ErrorKind::InvalidData => write_response(
             &mut stream,
             &Response::new(500, "the server made a response that cannot be sent"),
+            &method,
         ),
         result => result,
     }
@@ -306,7 +324,7 @@ pub fn send(address: SocketAddr, request: &Request) -> io::Result<Response> {
         let request = request.clone().with_header("host", &address.to_string());
         write_request(&mut stream, &request)?;
     }
-    read_response(&mut BufReader::new(&stream))
+    read_response(&mut BufReader::new(&stream), &request.method)
 }
 
 fn set_timeouts(stream: &TcpStream) -> io::Result<()> {
@@ -314,7 +332,8 @@ fn set_timeouts(stream: &TcpStream) -> io::Result<()> {
     stream.set_write_timeout(Some(TIMEOUT))
 }
 
-/// Reads one request. A request without `content-length` has no body.
+/// Reads one request. A request that is not chunked and has no
+/// `content-length` has no body.
 ///
 /// # Errors
 ///
@@ -332,8 +351,13 @@ pub fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     if !is_token(method) || !is_target(path) || !is_version(version) {
         return Err(bad("the request line is not `METHOD PATH HTTP/1.1`"));
     }
-    let (headers, length) = read_headers(reader)?;
-    let body = read_body(reader, length.unwrap_or(0))?;
+    let mut headers = read_headers(reader)?;
+    let body = match framing(&headers, version)? {
+        Framing::Length(length) => read_body(reader, length)?,
+        Framing::Chunked => read_chunks(reader)?,
+        Framing::Unstated => Vec::new(),
+    };
+    headers.retain(|(name, _)| !(is_for_connection(name) || is_length(name)));
     Ok(Request {
         method: method.to_owned(),
         path: path.to_owned(),
@@ -342,16 +366,34 @@ pub fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     })
 }
 
-/// Reads one response. A response without `content-length` has a body that
-/// ends when the connection closes. Responses with status 1xx, 204 or 304
-/// never have a body.
+/// Reads the response to a request with this method. The method matters: the
+/// reply to `HEAD` states the size of a body, but the body does not follow.
+/// Responses with status 204 or 304 never have a body either.
+///
+/// A response that is not chunked and has no `content-length` has a body that
+/// ends when the connection closes. Interim responses, such as `100 Continue`,
+/// are skipped.
 ///
 /// # Errors
 ///
 /// Returns an error of kind [`io::ErrorKind::InvalidData`] if the response is
-/// malformed or over a limit, [`io::ErrorKind::UnexpectedEof`] if it ends too
-/// early, and any error from the reader.
-pub fn read_response(reader: &mut impl BufRead) -> io::Result<Response> {
+/// malformed or over a limit, or if it switches to another protocol, such as
+/// `WebSocket`. Returns [`io::ErrorKind::UnexpectedEof`] if it ends too early,
+/// and any error from the reader.
+pub fn read_response(reader: &mut impl BufRead, method: &str) -> io::Result<Response> {
+    for _ in 0..=MAX_INTERIM {
+        let response = read_any_response(reader, method)?;
+        match response.status {
+            101 => return Err(bad("the server switched to another protocol")),
+            100..200 => {}
+            _ => return Ok(response),
+        }
+    }
+    Err(bad("there are more than 100 interim responses"))
+}
+
+/// Reads one response, which may be an interim one.
+fn read_any_response(reader: &mut impl BufRead, method: &str) -> io::Result<Response> {
     let line = read_line(reader)?;
     // The reason phrase after the code may hold spaces, or be missing.
     let mut parts = line.splitn(3, ' ');
@@ -362,14 +404,16 @@ pub fn read_response(reader: &mut impl BufRead) -> io::Result<Response> {
     let Some(status) = status else {
         return Err(bad("the status line is not `HTTP/1.1 CODE REASON`"));
     };
-    let (headers, length) = read_headers(reader)?;
-    let body = if status < 200 || status == 204 || status == 304 {
-        Vec::new()
-    } else if let Some(length) = length {
-        read_body(reader, length)?
-    } else {
-        read_to_close(reader)?
+    let mut headers = read_headers(reader)?;
+    let framing = framing(&headers, version)?;
+    let has_body = has_body(method, status);
+    let body = match framing {
+        _ if !has_body => Vec::new(),
+        Framing::Length(length) => read_body(reader, length)?,
+        Framing::Chunked => read_chunks(reader)?,
+        Framing::Unstated => read_to_close(reader)?,
     };
+    headers.retain(|(name, _)| !(is_for_connection(name) || has_body && is_length(name)));
     Ok(Response {
         status,
         headers,
@@ -396,10 +440,22 @@ pub fn write_request(writer: &mut impl Write, request: &Request) -> io::Result<(
         ));
     }
     let first = format!("{} {} HTTP/1.1", request.method, request.path);
-    write_message(writer, &first, &request.headers, &request.body)
+    let length = request.body.len().to_string();
+    write_message(
+        writer,
+        &first,
+        &request.headers,
+        Some(&length),
+        &request.body,
+    )
 }
 
-/// Writes one response, with `content-length` and `connection: close`.
+/// Writes the response to a request with this method, with `content-length`
+/// and `connection: close`.
+///
+/// The reply to `HEAD`, and a response with status 204 or 304, is written
+/// without its body. It gets a `content-length` only if the response has that
+/// header, or if it is a reply to `HEAD` with a body to take the size from.
 ///
 /// # Errors
 ///
@@ -407,25 +463,103 @@ pub fn write_request(writer: &mut impl Write, request: &Request) -> io::Result<(
 /// nothing, if the response cannot be sent as it is: a status outside 100 to
 /// 999, a header name that is not a single word, a header value with control
 /// characters (such as a line break) or spaces at either end, a
-/// `transfer-encoding` header, or a body over [`MAX_BODY`]. Also returns any
-/// error from the writer.
-pub fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()> {
+/// `transfer-encoding` header, a `content-length` that is used and is not a
+/// number, or a body over [`MAX_BODY`]. Also returns any error from the writer.
+pub fn write_response(
+    writer: &mut impl Write,
+    response: &Response,
+    method: &str,
+) -> io::Result<()> {
     if !(100..=999).contains(&response.status) {
         return Err(bad("the status must be from 100 to 999"));
     }
     let first = format!("HTTP/1.1 {} {}", response.status, reason(response.status));
-    write_message(writer, &first, &response.headers, &response.body)
+    let size = response.body.len().to_string();
+    if has_body(method, response.status) {
+        return write_message(
+            writer,
+            &first,
+            &response.headers,
+            Some(&size),
+            &response.body,
+        );
+    }
+    let length = match response.header("content-length") {
+        Some(stated) => {
+            parse_length(stated)?;
+            Some(stated)
+        }
+        None if method == "HEAD" && !response.body.is_empty() => Some(&*size),
+        None => None,
+    };
+    write_message(writer, &first, &response.headers, length, &[])
 }
 
-/// Reads the header lines up to the empty line that ends them. Returns the
-/// headers and the `content-length`, if there is one.
-fn read_headers(reader: &mut impl BufRead) -> io::Result<(Headers, Option<usize>)> {
-    let mut headers = Vec::new();
+/// Whether the response to this method with this status has a body.
+fn has_body(method: &str, status: u16) -> bool {
+    method != "HEAD" && status >= 200 && status != 204 && status != 304
+}
+
+/// How a message says where its body ends.
+enum Framing {
+    /// With a `content-length`.
+    Length(usize),
+    /// With a size before each piece, and a piece of size 0 at the end.
+    Chunked,
+    /// Not at all.
+    Unstated,
+}
+
+/// Finds out where the body ends. Anything that two programs could read in two
+/// ways is refused, because then one could be tricked into seeing a message
+/// that the other does not see.
+fn framing(headers: &Headers, version: &str) -> io::Result<Framing> {
     let mut length = None;
+    let mut encoding = None;
+    for (name, value) in headers {
+        if is_length(name) {
+            if length.replace(parse_length(value)?).is_some() {
+                return Err(bad("there is more than one content-length"));
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && encoding.replace(value).is_some()
+        {
+            return Err(bad("there is more than one transfer-encoding"));
+        }
+    }
+    match (encoding, length) {
+        (None, None) => Ok(Framing::Unstated),
+        (None, Some(length)) => Ok(Framing::Length(length)),
+        (Some(_), Some(_)) => Err(bad(
+            "there is both a transfer-encoding and a content-length",
+        )),
+        // HTTP/1.0 has no chunked bodies, so nobody can say what this means.
+        (Some(_), None) if version == "HTTP/1.0" => {
+            Err(bad("an HTTP/1.0 message has a transfer-encoding"))
+        }
+        (Some(encoding), None) if encoding.eq_ignore_ascii_case("chunked") => Ok(Framing::Chunked),
+        (Some(_), None) => Err(bad("the only supported transfer-encoding is chunked")),
+    }
+}
+
+/// Headers that describe one connection, and not the message.
+fn is_for_connection(name: &str) -> bool {
+    ["connection", "transfer-encoding", "trailer"]
+        .iter()
+        .any(|header| name.eq_ignore_ascii_case(header))
+}
+
+fn is_length(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+}
+
+/// Reads the header lines up to the empty line that ends them.
+fn read_headers(reader: &mut impl BufRead) -> io::Result<Headers> {
+    let mut headers = Vec::new();
     for _ in 0..=MAX_HEADERS {
         let line = read_line(reader)?;
         if line.is_empty() {
-            return Ok((headers, length));
+            return Ok(headers);
         }
         // A line that starts with a space continues the one before. HTTP/1.1
         // no longer allows it, and readers that disagree on it can be tricked.
@@ -443,32 +577,29 @@ fn read_headers(reader: &mut impl BufRead) -> io::Result<(Headers, Option<usize>
         if !is_value(value) {
             return Err(bad("a header value holds a control character"));
         }
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(bad(
-                "transfer-encoding is not supported, so chunked bodies are refused",
-            ));
-        }
-        if name.eq_ignore_ascii_case("content-length") {
-            if length.replace(parse_length(value)?).is_some() {
-                return Err(bad("there is more than one content-length"));
-            }
-        } else if !name.eq_ignore_ascii_case("connection") {
-            headers.push((name.to_owned(), value.to_owned()));
-        }
+        headers.push((name.to_owned(), value.to_owned()));
     }
     Err(bad("there are more than 100 header lines"))
 }
 
-/// Parses a `content-length`: digits only, at most [`MAX_BODY`].
+/// Parses a `content-length`: digits only. The size may be over [`MAX_BODY`],
+/// because a reply to `HEAD` can state the size of a large file.
 fn parse_length(value: &str) -> io::Result<usize> {
     // `parse` alone would also take a leading `+`.
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad("content-length is not a number"));
     }
-    match value.parse::<usize>() {
-        Ok(length) if length <= MAX_BODY => Ok(length),
-        _ => Err(bad("the body is larger than 1 MiB")),
+    // Only a number that is too large for `usize` fails here.
+    Ok(value.parse().unwrap_or(usize::MAX))
+}
+
+/// Parses the size of a chunk: hexadecimal digits only.
+fn parse_chunk_size(value: &str) -> io::Result<usize> {
+    // `from_str_radix` alone would also take a leading `+`.
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(bad("the size of a chunk is not a hexadecimal number"));
     }
+    Ok(usize::from_str_radix(value, 16).unwrap_or(usize::MAX))
 }
 
 /// Parses a status code: exactly three digits, from 100.
@@ -480,6 +611,9 @@ fn parse_status(code: &str) -> Option<u16> {
 }
 
 fn read_body(reader: &mut impl BufRead, length: usize) -> io::Result<Vec<u8>> {
+    if length > MAX_BODY {
+        return Err(bad("the body is larger than 1 MiB"));
+    }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
@@ -489,6 +623,39 @@ fn read_body(reader: &mut impl BufRead, length: usize) -> io::Result<Vec<u8>> {
         }
     })?;
     Ok(body)
+}
+
+/// Reads a chunked body and puts the pieces together. Each piece is a line
+/// with its size, that many bytes, and a line ending:
+///
+/// ```text
+/// 5
+/// hello
+/// 0
+///
+/// ```
+fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_line(reader)?;
+        // After a `;` there can be extensions. Nothing here uses them.
+        let size = line.split(';').next().unwrap_or_default();
+        let size = parse_chunk_size(size.trim_end_matches([' ', '\t']))?;
+        if size == 0 {
+            // The trailers end with an empty line, like headers do.
+            read_headers(reader)?;
+            return Ok(body);
+        }
+        if size > MAX_BODY - body.len() {
+            return Err(bad("the body is larger than 1 MiB"));
+        }
+        body.append(&mut read_body(reader, size)?);
+        // `read_line` also takes a line feed alone, and could then miss that
+        // the size is wrong by one.
+        if read_body(reader, 2)? != b"\r\n" {
+            return Err(bad("a chunk does not end where its size says"));
+        }
+    }
 }
 
 fn read_to_close(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
@@ -524,6 +691,7 @@ fn write_message(
     writer: &mut impl Write,
     first: &str,
     headers: &[(String, String)],
+    length: Option<&str>,
     body: &[u8],
 ) -> io::Result<()> {
     if body.len() > MAX_BODY {
@@ -545,7 +713,7 @@ fn write_message(
             return Err(bad("transfer-encoding is not supported"));
         }
         // This library writes these two itself, so they match what it sends.
-        if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("connection") {
+        if is_length(name) || name.eq_ignore_ascii_case("connection") {
             continue;
         }
         head.push_str(name);
@@ -553,9 +721,12 @@ fn write_message(
         head.push_str(value);
         head.push_str("\r\n");
     }
-    head.push_str("content-length: ");
-    head.push_str(&body.len().to_string());
-    head.push_str("\r\nconnection: close\r\n\r\n");
+    if let Some(length) = length {
+        head.push_str("content-length: ");
+        head.push_str(length);
+        head.push_str("\r\n");
+    }
+    head.push_str("connection: close\r\n\r\n");
     // One buffer, so the message leaves in as few network packets as it can.
     let mut message = head.into_bytes();
     message.extend_from_slice(body);
@@ -632,7 +803,14 @@ mod tests {
     }
 
     fn parse_response(text: &[u8]) -> io::Result<Response> {
-        read_response(&mut &text[..])
+        read_response(&mut &text[..], "GET")
+    }
+
+    /// Writes the response to a request with this method.
+    fn response_wire(response: &Response, method: &str) -> String {
+        let mut bytes = Vec::new();
+        write_response(&mut bytes, response, method).unwrap();
+        String::from_utf8(bytes).unwrap()
     }
 
     fn wire(request: &Request) -> Vec<u8> {
@@ -663,7 +841,7 @@ mod tests {
             Response::new(599, ""),
         ] {
             let mut bytes = Vec::new();
-            write_response(&mut bytes, &sent).unwrap();
+            write_response(&mut bytes, &sent, "GET").unwrap();
             assert_eq!(parse_response(&bytes).unwrap(), sent);
         }
     }
@@ -715,8 +893,13 @@ mod tests {
             b"GET / HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 1\r\n\r\nx",
             b"GET / HTTP/1.1\r\ncontent-length: 1048577\r\n\r\n",
             b"GET / HTTP/1.1\r\ncontent-length: 99999999999999999999999\r\n\r\n",
-            b"GET / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n",
             b"GET / HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n",
+            b"GET / HTTP/1.1\r\ntransfer-encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.1\r\ntransfer-encoding:\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.1\r\ntransfer-encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.1\r\ntransfer-encoding: chunked\r\ncontent-length: 5\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.1\r\ncontent-length: 5\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
             b"GET /\xff HTTP/1.1\r\n\r\n",
             long_line.as_bytes(),
             many_headers.as_bytes(),
@@ -750,6 +933,166 @@ mod tests {
             let error = parse(&bytes[..end]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut at {end}");
         }
+    }
+
+    /// A chunked request with everything the format allows: small and large
+    /// hexadecimal digits, extensions, leading zeros and trailers.
+    const CHUNKED: &str = "POST /upload HTTP/1.1\r\nx-a: 1\r\nTrailer: x-sum\r\n\
+        Transfer-Encoding: Chunked\r\n\r\n\
+        a\r\n0123456789\r\n\
+        00B;name=\"value\"\r\nline\r\nbreak\r\n\
+        1 \r\n!\r\n\
+        000\r\nx-sum: 22\r\nx-b: 2\r\n\r\n";
+
+    #[test]
+    fn a_chunked_body_is_put_together_and_passed_on_with_its_length() {
+        let request = parse(CHUNKED.as_bytes()).unwrap();
+        let expected = Request::post("/upload", "0123456789line\r\nbreak!").with_header("x-a", "1");
+        assert_eq!(request, expected);
+        let text = String::from_utf8(wire(&request)).unwrap();
+        assert_eq!(
+            text,
+            "POST /upload HTTP/1.1\r\nx-a: 1\r\ncontent-length: 22\r\nconnection: close\r\n\r\n\
+             0123456789line\r\nbreak!"
+        );
+
+        // The end of the body is known, so what follows is not part of it.
+        let response = parse_response(
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nmore",
+        );
+        assert_eq!(response.unwrap(), Response::new(200, "hi"));
+        let empty = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n";
+        assert_eq!(parse_response(empty).unwrap(), Response::new(200, ""));
+    }
+
+    #[test]
+    fn a_cut_off_chunked_message_is_an_error_at_every_point() {
+        for end in 0..CHUNKED.len() {
+            let error = parse(&CHUNKED.as_bytes()[..end]).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "cut at {end}");
+        }
+    }
+
+    #[test]
+    fn damaged_chunks_are_refused() {
+        let long_line = format!("1;{}\r\nx\r\n0\r\n\r\n", "a".repeat(MAX_LINE));
+        let many_trailers = format!("0\r\n{}\r\n", "a: b\r\n".repeat(101));
+        for body in [
+            "\r\n\r\n",
+            "x\r\n\r\n",
+            "+1\r\na\r\n0\r\n\r\n",
+            "-1\r\na\r\n0\r\n\r\n",
+            "0x1\r\na\r\n0\r\n\r\n",
+            " 1\r\na\r\n0\r\n\r\n",
+            ";a=b\r\n\r\n",
+            // The size is too small, then too large.
+            "1\r\nab\r\n0\r\n\r\n",
+            "3\r\nab\r\n0\r\n\r\n0\r\n\r\n",
+            // Other bytes, or a line feed alone, after the chunk.
+            "2\r\nab..0\r\n\r\n",
+            "2\r\nab\n0\r\n\r\n",
+            "0\r\nnot a trailer\r\n\r\n",
+            &long_line,
+            &many_trailers,
+        ] {
+            let text = format!("POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n{body}");
+            let error = parse(text.as_bytes()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_size_limit_counts_all_chunks_together() {
+        let read = |sizes: &[usize]| {
+            let mut text = b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+            for &size in sizes {
+                write!(text, "{size:x}\r\n{}\r\n", "x".repeat(size)).unwrap();
+            }
+            text.extend_from_slice(b"0\r\n\r\n");
+            parse(&text).map(|request| request.body.len())
+        };
+        let half = MAX_BODY / 2;
+        assert_eq!(read(&[half, half]).unwrap(), MAX_BODY);
+        for sizes in [&[half, half, 1][..], &[MAX_BODY + 1]] {
+            let error = read(sizes).unwrap_err();
+            assert_eq!(error.to_string(), "the body is larger than 1 MiB");
+        }
+        // The size alone is enough. Nothing waits for the bytes, and a number
+        // that does not fit in memory does not wrap around.
+        for size in ["100001", "ffffffffffffffff", "10000000000000001"] {
+            let text = format!("POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n{size}\r\n");
+            let error = parse(text.as_bytes()).unwrap_err();
+            assert_eq!(error.to_string(), "the body is larger than 1 MiB", "{size}");
+        }
+    }
+
+    #[test]
+    fn a_reply_to_head_states_a_size_but_has_no_body() {
+        let read = |text: &str, method| read_response(&mut text.as_bytes(), method);
+        // The size may be far over the limit, because nothing follows.
+        let text = "HTTP/1.1 200 OK\r\nContent-Length: 5000000000\r\n\r\n";
+        let reply = read(text, "HEAD").unwrap();
+        assert_eq!(
+            reply,
+            Response::new(200, "").with_header("Content-Length", "5000000000")
+        );
+        assert!(read(text, "GET").is_err());
+        // It is passed on as it came, also when there is no size.
+        assert_eq!(
+            response_wire(&reply, "HEAD"),
+            "HTTP/1.1 200 OK\r\ncontent-length: 5000000000\r\nconnection: close\r\n\r\n"
+        );
+        let text = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+        let reply = read(text, "HEAD").unwrap();
+        assert_eq!(reply, Response::new(200, ""));
+        assert_eq!(
+            response_wire(&reply, "HEAD"),
+            "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n"
+        );
+        // Our own services can answer `HEAD` the same way as `GET`.
+        assert_eq!(
+            response_wire(&Response::new(200, "hello"), "HEAD"),
+            "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\n"
+        );
+        let bad = Response::new(200, "").with_header("content-length", "5, 5");
+        assert!(write_response(&mut Vec::new(), &bad, "HEAD").is_err());
+    }
+
+    #[test]
+    fn a_status_without_a_body_is_written_without_one() {
+        for status in [204, 304] {
+            let text = response_wire(&Response::new(status, "ignored"), "GET");
+            assert!(text.ends_with("\r\nconnection: close\r\n\r\n"), "{text}");
+            assert!(!text.contains("content-length"), "{text}");
+        }
+        let stated = Response::new(304, "").with_header("Content-Length", "7");
+        let text = response_wire(&stated, "GET");
+        assert!(text.contains("\r\ncontent-length: 7\r\n"), "{text}");
+        assert_eq!(parse_response(text.as_bytes()).unwrap().headers.len(), 1);
+    }
+
+    #[test]
+    fn interim_responses_are_skipped() {
+        let interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\n";
+        let last = "HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\nok";
+        let text = format!("{interim}{last}");
+        assert_eq!(
+            parse_response(text.as_bytes()).unwrap(),
+            Response::new(201, "ok")
+        );
+        // There must be a real one, after at most 100 others.
+        let error = parse_response(interim.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let one = "HTTP/1.1 100 Continue\r\n\r\n";
+        let text = format!("{}{last}", one.repeat(100));
+        assert!(parse_response(text.as_bytes()).is_ok());
+        let text = format!("{}{last}", one.repeat(101));
+        let error = parse_response(text.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // After this one, the connection no longer speaks HTTP.
+        let text = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n";
+        let error = parse_response(text.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -811,7 +1154,8 @@ mod tests {
             assert!(bytes.is_empty(), "{request:?}");
         }
         for status in [0, 99, 1000] {
-            let error = write_response(&mut Vec::new(), &Response::new(status, "")).unwrap_err();
+            let response = Response::new(status, "");
+            let error = write_response(&mut Vec::new(), &response, "GET").unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }
     }
@@ -833,9 +1177,12 @@ mod tests {
         write_response(
             &mut response,
             &Response::new(200, "fine").with_header("a", "b"),
+            "GET",
         )
         .unwrap();
-        for good in [request, response] {
+        let chunked = CHUNKED.as_bytes().to_vec();
+        let chunked_response = CHUNKED.replace("POST /upload HTTP/1.1", "HTTP/1.1 200 OK");
+        for good in [request, response, chunked, chunked_response.into_bytes()] {
             for _ in 0..5_000 {
                 let mut bytes = good.clone();
                 for _ in 0..=next() % 4 {
@@ -864,7 +1211,7 @@ mod tests {
     fn send_raw(address: SocketAddr, bytes: &[u8]) -> Response {
         let mut stream = TcpStream::connect(address).unwrap();
         stream.write_all(bytes).unwrap();
-        read_response(&mut BufReader::new(&stream)).unwrap()
+        read_response(&mut BufReader::new(&stream), "GET").unwrap()
     }
 
     #[test]
@@ -884,6 +1231,27 @@ mod tests {
         let named = Request::new("GET", "/").with_header("Host", "shop.local");
         let response = send(address, &named).unwrap();
         assert_eq!(response.body_text(), Some("GET / shop.local"));
+    }
+
+    #[test]
+    fn the_server_and_the_client_speak_head() {
+        let address = start(MAX_CONNECTIONS, |request| match &*request.path {
+            "/panic" => panic!("this handler panics on purpose"),
+            _ => Response::new(200, "hello"),
+        });
+        for (path, status, length) in [("/", 200, "5"), ("/panic", 500, "27")] {
+            let reply = send(address, &Request::new("HEAD", path)).unwrap();
+            assert_eq!(
+                reply,
+                Response::new(status, "").with_header("content-length", length)
+            );
+            // Nothing comes after the headers.
+            let mut stream = TcpStream::connect(address).unwrap();
+            write!(stream, "HEAD {path} HTTP/1.1\r\n\r\n").unwrap();
+            let mut text = String::new();
+            stream.read_to_string(&mut text).unwrap();
+            assert!(text.ends_with("\r\n\r\n"), "{text}");
+        }
     }
 
     #[test]
@@ -918,7 +1286,7 @@ mod tests {
         // This connection sends nothing, so it holds the only slot.
         let held = TcpStream::connect(address).unwrap();
         let mut refused = TcpStream::connect(address).unwrap();
-        let response = read_response(&mut BufReader::new(&mut refused)).unwrap();
+        let response = read_response(&mut BufReader::new(&mut refused), "GET").unwrap();
         assert_eq!(response.status, 503);
         // Once the first connection closes, its slot is free again. Until the
         // server notices, a try gets 503, or a reset connection, because a

@@ -91,6 +91,25 @@ fn the_address_in_a_recorded_request_is_never_contacted() {
 }
 
 #[test]
+fn a_head_request_can_be_replayed() {
+    let (address, requests) = service();
+    let size = |size| Ok(Response::new(200, "").with_header("content-length", size));
+    let head = |path| Request::new("HEAD", path).with_header("host", "shop");
+    let recording = [
+        exchange("shop", 0, head("/pen"), size("4")),
+        exchange("shop", 2, head("/lamp"), size("4")),
+    ];
+    // The service answers with the path, so the second size is 5 now.
+    let answers = replay(&recording, "shop", address).unwrap();
+    assert_eq!(answers[1].replayed, size("5"));
+    let differs: Vec<_> = answers.iter().map(Answer::differs).collect();
+    assert_eq!(differs, [false, true]);
+    assert!(!failed(&answers[0].replayed));
+    let sent: Vec<_> = requests.try_iter().collect();
+    assert_eq!(sent, [head("/pen"), head("/lamp")]);
+}
+
+#[test]
 fn a_replay_refuses_addresses_outside_this_machine() {
     let request = Request::new("GET", "/");
     let recording = [exchange("shop", 0, request, Ok(Response::new(200, "")))];

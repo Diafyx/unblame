@@ -1,0 +1,17 @@
+[package]
+name = "unblame-replay"
+description = "Sends recorded requests to a fresh copy of the services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+unblame-http = { path = "../http" }
+unblame-record = { path = "../record" }
+
+[lints]
+workspace = true

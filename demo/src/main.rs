@@ -15,10 +15,15 @@
 //!   and after the updates. Each service runs as its own process.
 //! - `cargo run -p unblame-demo -- record <file>` also records the traffic after
 //!   the updates.
+//! - `cargo run -p unblame-demo -- replay <file> payment=v1` sends the recorded
+//!   orders to fresh services, with payment back on v1. A service that is not
+//!   named runs v2, as in the recording.
 //! - `cargo run -p unblame-demo -- stock v1` runs one service. It prints its
 //!   address, and stops when its standard input closes.
 
 mod payment;
+mod replay;
+mod services;
 mod shop;
 mod stock;
 mod story;
@@ -35,6 +40,7 @@ use unblame_http::{Request, Response};
 
 const USAGE: &str = "usage: unblame-demo
        unblame-demo record <file>
+       unblame-demo replay <file> [<service>=<v1|v2>]...
        unblame-demo stock <v1|v2>
        unblame-demo payment <v1|v2>
        unblame-demo shop <v1|v2> <stock address> <payment address>";
@@ -83,6 +89,14 @@ fn run(args: &[&str]) -> Result<(), Box<dyn Error>> {
     match *args {
         [] => story::play(None)?,
         ["record", file] => story::play(Some(Path::new(file)))?,
+        ["replay", file, ref changes @ ..] => {
+            // A recording holds the traffic after the updates.
+            let mut versions = services::Versions::all(Version::V2);
+            for change in changes {
+                versions.change(change)?;
+            }
+            replay::run(Path::new(file), versions)?;
+        }
         ["stock", version] => {
             let stock = stock::Stock::new(version.parse()?);
             serve(move |request| stock.handle(request))?;
@@ -147,6 +161,8 @@ mod tests {
     fn bad_arguments_are_an_error() {
         for args in [
             &["stock"][..],
+            &["replay"],
+            &["replay", "missing.unblame", "payment=v3"],
             &["stock", "v3"],
             &["bank", "v1"],
             &["shop", "v1", "127.0.0.1:1"],

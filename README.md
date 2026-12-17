@@ -26,6 +26,12 @@ It can also record the traffic between the services, in the [recording file form
 cargo run -p unblame-demo -- record shop.unblame
 ```
 
+Then it can send the recorded orders to fresh copies of the services. This runs payment on its old version, and the failed orders work again:
+
+```sh
+cargo run -p unblame-demo -- replay shop.unblame payment=v1
+```
+
 A recording holds everything the services send each other, and nothing is hidden yet. Do not record real traffic.
 
 ## Contributing

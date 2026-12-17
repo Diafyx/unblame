@@ -12,15 +12,19 @@
 //! Every service has a v1 and a v2. One of the three v2 updates has a bug.
 //!
 //! - `cargo run -p unblame-demo` plays the whole story: the same orders before
-//!   and after the updates. Each service runs as its own process.
-//! - `cargo run -p unblame-demo -- record <file>` also records the traffic after
-//!   the updates.
+//!   and after the updates, then the search for the update that broke them. Each
+//!   service runs as its own process.
+//! - `cargo run -p unblame-demo -- record <file>` sends the same orders, and
+//!   keeps the recording of the traffic after the updates.
+//! - `cargo run -p unblame-demo -- judge <file>` finds the cause in a recording,
+//!   by undoing one update at a time.
 //! - `cargo run -p unblame-demo -- replay <file> payment=v1` sends the recorded
 //!   orders to fresh services, with payment back on v1. A service that is not
 //!   named runs v2, as in the recording.
 //! - `cargo run -p unblame-demo -- stock v1` runs one service. It prints its
 //!   address, and stops when its standard input closes.
 
+mod judge;
 mod payment;
 mod replay;
 mod services;
@@ -40,6 +44,7 @@ use unblame_http::{Request, Response};
 
 const USAGE: &str = "usage: unblame-demo
        unblame-demo record <file>
+       unblame-demo judge <file>
        unblame-demo replay <file> [<service>=<v1|v2>]...
        unblame-demo stock <v1|v2>
        unblame-demo payment <v1|v2>
@@ -87,8 +92,17 @@ fn main() -> ExitCode {
 
 fn run(args: &[&str]) -> Result<(), Box<dyn Error>> {
     match *args {
-        [] => story::play(None)?,
-        ["record", file] => story::play(Some(Path::new(file)))?,
+        [] => {
+            let recording = story::TemporaryFile::new();
+            story::play(&recording.0)?;
+            println!();
+            judge::run(&recording.0)?;
+        }
+        ["record", file] => {
+            let count = story::play(Path::new(file))?;
+            println!("  {count} exchanges recorded in {file}");
+        }
+        ["judge", file] => judge::run(Path::new(file))?,
         ["replay", file, ref changes @ ..] => {
             // A recording holds the traffic after the updates.
             let mut versions = services::Versions::all(Version::V2);
@@ -161,6 +175,9 @@ mod tests {
     fn bad_arguments_are_an_error() {
         for args in [
             &["stock"][..],
+            &["record"],
+            &["judge"],
+            &["judge", "missing.unblame"],
             &["replay"],
             &["replay", "missing.unblame", "payment=v3"],
             &["stock", "v3"],

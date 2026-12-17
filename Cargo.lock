@@ -7,6 +7,7 @@ name = "unblame-demo"
 version = "0.0.0"
 dependencies = [
  "unblame-http",
+ "unblame-judge",
  "unblame-record",
  "unblame-replay",
 ]
@@ -14,6 +15,15 @@ dependencies = [
 [[package]]
 name = "unblame-http"
 version = "0.0.0"
+
+[[package]]
+name = "unblame-judge"
+version = "0.0.0"
+dependencies = [
+ "unblame-http",
+ "unblame-record",
+ "unblame-replay",
+]
 
 [[package]]
 name = "unblame-record"

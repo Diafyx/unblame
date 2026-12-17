@@ -2,8 +2,8 @@
 
 use crate::services::{Services, Versions};
 use crate::{Version, shop};
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{env, fs, io, process};
 use unblame_http::Request;
 use unblame_record::Recorder;
 
@@ -17,11 +17,32 @@ const ORDERS: [(&str, u64); 6] = [
     ("lamp", 27),
 ];
 
-/// Plays the story. With a path, records the traffic after the updates there,
-/// because that is when the orders fail.
-pub fn play(recording: Option<&Path>) -> io::Result<()> {
+/// A path for a new file in the system's temporary folder. The file is removed
+/// when this value is dropped.
+pub struct TemporaryFile(pub PathBuf);
+
+impl TemporaryFile {
+    pub fn new() -> Self {
+        let name = format!("unblame-demo-{}.unblame", process::id());
+        Self(env::temp_dir().join(name))
+    }
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        // This fails only if the file was never made, or is already gone.
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Plays the story. Records the traffic after the updates in a new file,
+/// because that is when the orders fail. Returns the number of exchanges.
+pub fn play(recording: &Path) -> io::Result<u64> {
     // Created first, so a bad path is an error before the story starts.
-    let recorder = recording.map(create_recorder).transpose()?;
+    let recorder = Recorder::create(recording).map_err(|error| {
+        let message = format!("could not create {}: {error}", recording.display());
+        io::Error::new(error.kind(), message)
+    })?;
 
     let before = Versions::all(Version::V1);
     println!("Before the updates: {before}");
@@ -29,20 +50,8 @@ pub fn play(recording: Option<&Path>) -> io::Result<()> {
     println!();
     let after = Versions::all(Version::V2);
     println!("After the updates: {after}");
-    send_orders(after, recorder.as_ref())?;
-
-    if let (Some(recorder), Some(path)) = (recorder, recording) {
-        let count = recorder.finish()?;
-        println!("  {count} exchanges recorded in {}", path.display());
-    }
-    Ok(())
-}
-
-fn create_recorder(path: &Path) -> io::Result<Recorder> {
-    Recorder::create(path).map_err(|error| {
-        let message = format!("could not create {}: {error}", path.display());
-        io::Error::new(error.kind(), message)
-    })
+    send_orders(after, Some(&recorder))?;
+    recorder.finish()
 }
 
 /// Starts the three services, sends every order and prints the replies. A

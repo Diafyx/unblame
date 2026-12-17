@@ -12,23 +12,33 @@ Every part is written in Rust with no outside packages.
 
 ## Status
 
-Pre-alpha. There is no release yet, and unblame cannot find a cause yet. Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).
+Pre-alpha. There is no release yet, and unblame cannot test your own services yet. Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).
 
-What runs today is the small shop that unblame will be tested on. This command sends the same orders to it before and after three updates, and one of the updates breaks the large orders:
+What runs today is the whole idea on a small shop. Three updates go out at the same time, and one of them breaks the large orders. This command records the failure, then replays it with one update undone at a time:
 
 ```sh
 cargo run -p unblame-demo
 ```
 
-It can also record the traffic between the services, in the [recording file format](crates/record/FORMAT.md):
+It ends with the result:
+
+```text
+Undoing one update at a time
+2 of 6 recorded requests failed.
+With nothing undone, the same requests fail again.
+  shop v2: ruled out, undoing it fixes 0 of 2 failed requests
+  stock v2: ruled out, undoing it fixes 0 of 2 failed requests
+  payment v2: confirmed by replay, undoing it fixes 2 of 2 failed requests
+The cause is payment v2.
+```
+
+If the first replay does not match the recording, every result is "cannot tell" instead of a guess.
+
+The steps also run one by one. This keeps the recording, in the [recording file format](crates/record/FORMAT.md), finds the cause in it, and shows every order with payment back on its old version:
 
 ```sh
 cargo run -p unblame-demo -- record shop.unblame
-```
-
-Then it can send the recorded orders to fresh copies of the services. This runs payment on its old version, and the failed orders work again:
-
-```sh
+cargo run -p unblame-demo -- judge shop.unblame
 cargo run -p unblame-demo -- replay shop.unblame payment=v1
 ```
 

@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -10,6 +10,15 @@ use std::time::Duration;
 use unblame_record::load;
 
 const DEMO: &str = env!("CARGO_BIN_EXE_unblame-demo");
+
+/// A path for a new recording. Every test has its own, because tests run at
+/// the same time.
+fn new_path(name: &str) -> PathBuf {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    // It may be there from an earlier run.
+    let _ = fs::remove_file(&path);
+    path
+}
 
 /// One order in the output: the amount in cents, the status and the message.
 fn orders(text: &str) -> Vec<(u64, &str, &str)> {
@@ -53,10 +62,8 @@ fn every_order_works_before_the_updates_and_only_large_ones_fail_after() {
 }
 
 #[test]
-fn the_recording_holds_every_call_and_changes_no_answer() {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("story.unblame");
-    // It may be there from an earlier run.
-    let _ = fs::remove_file(&path);
+fn the_recording_holds_every_call() {
+    let path = new_path("story.unblame");
     let plain = Command::new(DEMO).output().unwrap();
     let recorded = Command::new(DEMO)
         .arg("record")
@@ -65,11 +72,12 @@ fn the_recording_holds_every_call_and_changes_no_answer() {
         .unwrap();
     assert!(recorded.status.success(), "{recorded:?}");
 
-    // The answers are the same. Only the last line is new.
+    // The same story, with another end.
     let plain = String::from_utf8(plain.stdout).unwrap();
     let recorded = String::from_utf8(recorded.stdout).unwrap();
     let last = format!("  20 exchanges recorded in {}\n", path.display());
-    assert_eq!(recorded, plain + &last);
+    let (story, _) = plain.split_once("\nUndoing one update").unwrap();
+    assert_eq!(recorded, format!("{story}{last}"));
 
     // Every call, in the order the requests arrived, with its order id.
     let exchanges = load(&path).unwrap();
@@ -114,6 +122,8 @@ fn the_recording_holds_every_call_and_changes_no_answer() {
 #[test]
 fn no_service_is_left_when_the_story_is_killed() {
     let mut story = Command::new(DEMO)
+        .arg("record")
+        .arg(new_path("killed.unblame"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

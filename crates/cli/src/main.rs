@@ -7,7 +7,9 @@
 //!
 //! Every service runs in a fresh copy: unblame picks free ports, gives each
 //! service a folder of its own, and stops everything again when it is done,
-//! also if it is killed. See [`guard`] for how.
+//! also if it is killed. See [`guard`] for how. The services of a copy that
+//! check or judge starts share a network namespace of their own, so they
+//! cannot reach other machines.
 
 mod check;
 mod config;
@@ -70,6 +72,7 @@ enum Action {
     Record(record::Args),
     Judge(judge::Judging),
     Guard,
+    Network,
 }
 
 fn main() -> ExitCode {
@@ -97,6 +100,11 @@ fn main() -> ExitCode {
             guard::run();
             Ok(())
         }
+        Action::Network => {
+            // Before anything else, while the process has one thread.
+            unblame_netns::run_holder();
+            Ok(())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -115,6 +123,7 @@ fn parse_args(args: &[OsString]) -> Result<Action, String> {
         Some("-h" | "--help" | "help") => Ok(Action::Help),
         Some("-V" | "--version") => Ok(Action::Version),
         Some(guard::COMMAND) if rest.is_empty() => Ok(Action::Guard),
+        Some(copy::NETWORK_COMMAND) if rest.is_empty() => Ok(Action::Network),
         Some("record") => Ok(record::parse(rest)?.map_or(Action::Help, Action::Record)),
         Some(record::WORKER) => record::parse_worker(rest).map(Action::Record),
         Some("check") => {
@@ -175,6 +184,7 @@ mod tests {
             Ok(Action::Check("x".into()))
         );
         assert_eq!(parse(&[guard::COMMAND]), Ok(Action::Guard));
+        assert_eq!(parse(&[copy::NETWORK_COMMAND]), Ok(Action::Network));
         assert_eq!(parse(&["record", "--help"]), Ok(Action::Help));
         assert!(matches!(
             parse(&["record", "a.unblame"]),
@@ -200,6 +210,7 @@ mod tests {
             &["check", "extra"],
             &["check", "--wait", "3"],
             &[guard::COMMAND, "x"],
+            &[copy::NETWORK_COMMAND, "x"],
         ] {
             assert!(parse(args).is_err(), "accepted {args:?}");
         }
@@ -211,6 +222,10 @@ mod tests {
         assert!(HELP.contains("unblame record"));
         assert!(HELP.contains("unblame judge"));
         assert!(!HELP.contains(guard::COMMAND), "the guard is internal");
+        assert!(
+            !HELP.contains(copy::NETWORK_COMMAND),
+            "the holder is internal"
+        );
         assert!(
             !HELP.contains(record::WORKER),
             "the recording process is internal"

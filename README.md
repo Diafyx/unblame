@@ -68,6 +68,8 @@ PATH="$PWD/target/debug:$PATH" unblame judge --config crates/cli/demo.conf shop.
 
 It exits with 0 when it names a cause, 3 when it finds none, and 1 on an error. `unblame --help` lists every option.
 
+The copies that `unblame check` and `unblame judge` start run in a network of their own, so a replay cannot reach a real system, such as a real payment provider. This needs a Linux system that lets normal users make user namespaces. [CONFIG.md](crates/cli/CONFIG.md#no-calls-to-other-machines) says how to check.
+
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send a change. Report security issues privately, as [SECURITY.md](SECURITY.md) explains.

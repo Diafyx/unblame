@@ -1,6 +1,9 @@
 //! Starts a copy of the whole system: every service in the config file, each
-//! as its own process, with a folder of its own.
+//! as its own process, with a folder of its own. The services of a copy that
+//! [`Copy::start`] makes share a network namespace of their own, so they
+//! reach each other and nothing else.
 
+use crate::check::CONFIG_HELP;
 use crate::config::{self, Address, Config, Service};
 use crate::guard::{self, Guard};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -16,6 +19,11 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+use unblame_netns::{Forward, Namespace};
+
+/// The hidden command that runs the holder of a copy's network namespace. It
+/// is not in the help text.
+pub const NETWORK_COMMAND: &str = "internal-network";
 
 /// How many lines of a service's output are kept, for error messages.
 const KEPT_LINES: usize = 20;
@@ -42,6 +50,11 @@ pub struct Copy<'a> {
     guard: &'a Guard,
     running: Vec<Running>,
     folder: Folder<'a>,
+    /// For each service, an address outside the namespace that leads to it.
+    forwards: Vec<Forward>,
+    /// The copy's own network. None for a copy on the network of this
+    /// machine, which only recording uses.
+    namespace: Option<Namespace>,
 }
 
 /// One running service.
@@ -65,6 +78,11 @@ pub struct StartError {
 
 #[derive(Debug)]
 pub enum Problem {
+    /// The system did not allow a network namespace for the copy. No
+    /// service has started.
+    Network(io::Error),
+    /// No address outside the namespace could be made for the service.
+    Forward(io::Error),
     /// The temporary folder could not be made or filled.
     Folder(io::Error),
     /// The program on a line of the config file could not be run.
@@ -85,6 +103,21 @@ impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = &self.service;
         match &self.problem {
+            Problem::Network(error) => {
+                // About the copy, not about one service, which has not started.
+                return write!(
+                    f,
+                    "could not give the copy a network namespace of its own: {error}.\n\
+                     unblame runs every copy of your services in one, so that no service can reach another machine. \
+                     It needs no root rights, but some systems do not allow it. \
+                     To check, run `unshare --user --net true` without sudo: it must work. \
+                     See {CONFIG_HELP}#no-calls-to-other-machines"
+                );
+            }
+            Problem::Forward(error) => write!(
+                f,
+                "could not make an address outside the copy for `{name}`: {error}"
+            ),
             Problem::Folder(error) => {
                 write!(f, "could not make the folder of `{name}`: {error}")
             }
@@ -146,8 +179,12 @@ fn seconds(wait: Duration) -> String {
 impl<'a> Copy<'a> {
     /// Starts every service, each after the services it calls, and waits
     /// until each one accepts connections. `pick` chooses its command.
-    /// `on_ready` gets the name and address of each service as soon as it is
-    /// ready, and how long it took.
+    /// `on_ready` gets the name of each service as soon as it is ready, the
+    /// address on this machine that leads to it, and how long it took.
+    ///
+    /// All services run in a new network namespace, so that they cannot
+    /// reach other machines. They get the addresses inside it in their
+    /// commands.
     ///
     /// If one fails, the ones already running are stopped again.
     pub fn start(
@@ -156,13 +193,23 @@ impl<'a> Copy<'a> {
         guard: &'a Guard,
         on_ready: &mut dyn FnMut(&str, SocketAddr, Duration),
     ) -> Result<Self, StartError> {
-        Self::start_behind(config, pick, guard, on_ready, &mut |_, address| Ok(address))
+        Self::launch(
+            config,
+            &pick,
+            guard,
+            on_ready,
+            &mut |_, address| Ok(address),
+            true,
+        )
     }
 
     /// Like [`Copy::start`], but puts something in front of every service
     /// once it is ready, such as a recorder. `front` gets the name and the
     /// address of the service, and returns the address to use instead. The
     /// services started after it get that address in their commands.
+    ///
+    /// The services run on the network of this machine, as they really run,
+    /// because the recorders in front of them run in unblame.
     pub fn start_behind(
         config: &Config,
         pick: impl Fn(&Service) -> &config::Command,
@@ -170,25 +217,50 @@ impl<'a> Copy<'a> {
         on_ready: &mut dyn FnMut(&str, SocketAddr, Duration),
         front: &mut dyn FnMut(&str, SocketAddr) -> io::Result<SocketAddr>,
     ) -> Result<Self, StartError> {
-        let folder = Folder::new(guard).map_err(|error| StartError {
+        Self::launch(config, &pick, guard, on_ready, front, false)
+    }
+
+    fn launch(
+        config: &Config,
+        pick: &dyn Fn(&Service) -> &config::Command,
+        guard: &'a Guard,
+        on_ready: &mut dyn FnMut(&str, SocketAddr, Duration),
+        front: &mut dyn FnMut(&str, SocketAddr) -> io::Result<SocketAddr>,
+        own_network: bool,
+    ) -> Result<Self, StartError> {
+        let error = |problem| StartError {
             service: config.services[0].name.clone(),
-            problem: Problem::Folder(error),
+            problem,
             output: Vec::new(),
-        })?;
+        };
+        // First, so that no service starts if the system does not allow it.
+        let namespace = if own_network {
+            let namespace = std::env::current_exe().and_then(|program| {
+                let mut holder = process::Command::new(program);
+                holder.arg(NETWORK_COMMAND);
+                Namespace::start(holder)
+            });
+            Some(namespace.map_err(|problem| error(Problem::Network(problem)))?)
+        } else {
+            None
+        };
+        let folder = Folder::new(guard).map_err(|problem| error(Problem::Folder(problem)))?;
         let mut copy = Self {
             guard,
             running: Vec::new(),
             folder,
+            forwards: Vec::new(),
+            namespace,
         };
         let mut addresses = BTreeMap::new();
         let mut ports = BTreeSet::new();
         for service in &config.services {
             let started = Instant::now();
             let result = copy
-                .start_one(config, service, &pick, &addresses, &mut ports)
-                .and_then(|address| {
-                    on_ready(&service.name, address, started.elapsed());
-                    front(&service.name, address).map_err(Problem::Recorder)
+                .start_one(config, service, pick, &addresses, &mut ports)
+                .and_then(|(inside, outside)| {
+                    on_ready(&service.name, outside, started.elapsed());
+                    front(&service.name, inside).map_err(Problem::Recorder)
                 });
             match result {
                 Ok(address) => {
@@ -213,6 +285,9 @@ impl<'a> Copy<'a> {
         Ok(copy)
     }
 
+    /// Starts one service and waits until it is ready. Returns the address it
+    /// listens on, and the address on this machine that leads to it. Without
+    /// a namespace of its own, the two are the same.
     fn start_one(
         &mut self,
         config: &Config,
@@ -220,7 +295,7 @@ impl<'a> Copy<'a> {
         pick: &dyn Fn(&Service) -> &config::Command,
         addresses: &BTreeMap<String, SocketAddr>,
         ports: &mut BTreeSet<u16>,
-    ) -> Result<SocketAddr, Problem> {
+    ) -> Result<(SocketAddr, SocketAddr), Problem> {
         let dir = self.folder.path.join(&service.name);
         fs::create_dir(&dir).map_err(Problem::Folder)?;
         if let Some(files) = &service.files {
@@ -238,15 +313,19 @@ impl<'a> Copy<'a> {
         };
         let command = pick(service);
         let (program, args) = command.expand(&values);
-        let mut process = process::Command::new(&program)
+        let mut start = process::Command::new(&program);
+        start
             .args(args)
             .current_dir(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .map_err(|error| Problem::Run(program, command.line, error))?;
+            .process_group(0);
+        let mut process = match &self.namespace {
+            Some(namespace) => namespace.spawn(start),
+            None => start.spawn(),
+        }
+        .map_err(|error| Problem::Run(program, command.line, error))?;
         let input = process.stdin.take();
         let (output, first_line) = Output::capture(&mut process);
         self.running.push(Running {
@@ -260,7 +339,15 @@ impl<'a> Copy<'a> {
             .watch(running.process.id())
             .map_err(Problem::Guard)?;
         let given = port.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-        wait_until_ready(running, given, &first_line, config.wait)
+        let namespace = self.namespace.as_ref();
+        let inside = wait_until_ready(running, namespace, given, &first_line, config.wait)?;
+        let Some(namespace) = namespace else {
+            return Ok((inside, inside));
+        };
+        let forward = namespace.forward(inside).map_err(Problem::Forward)?;
+        let outside = forward.address();
+        self.forwards.push(forward);
+        Ok((inside, outside))
     }
 
     /// Stops every service. Returns the services that had already ended by
@@ -308,9 +395,11 @@ impl Drop for Copy<'_> {
     }
 }
 
-/// Waits until the service accepts connections.
+/// Waits until the service accepts connections, in the namespace if there is
+/// one.
 fn wait_until_ready(
     running: &mut Running,
+    namespace: Option<&Namespace>,
     given: Option<SocketAddr>,
     first_line: &Receiver<String>,
     wait: Duration,
@@ -328,7 +417,7 @@ fn wait_until_ready(
             }
         }
         if let Some(address) = address
-            && accepts(address)
+            && accepts(namespace, address)
         {
             return Ok(address);
         }
@@ -339,8 +428,13 @@ fn wait_until_ready(
     }
 }
 
-/// Whether something accepts connections at the address.
-fn accepts(address: SocketAddr) -> bool {
+/// Whether something accepts connections at the address, in the namespace
+/// if there is one. Its holder makes the connection inside, and does not
+/// count a connection to itself either.
+fn accepts(namespace: Option<&Namespace>, address: SocketAddr) -> bool {
+    if let Some(namespace) = namespace {
+        return namespace.connect(address).is_ok();
+    }
     // If nothing listens on a port, a connection to it can now and then
     // connect to itself: the system picks that same port for our end. That
     // is not a service, so it does not count.

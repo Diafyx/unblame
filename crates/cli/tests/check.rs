@@ -1,12 +1,16 @@
 //! Runs the `unblame` program like a user would.
 //!
-//! The services in these tests are small shell commands. A service that must
-//! accept connections prints the address of a listener that the test holds
-//! open, with `address = printed`. Every process that a test starts gets a
-//! mark in its environment, so the test can find any that are left.
+//! The services in these tests are small shell commands. unblame runs them
+//! in a network namespace, so a service that must accept connections has to
+//! listen in there: `READY` in a config file stands for the stock service of
+//! the demo, which listens and prints its address. A service that listens on
+//! the port that unblame gives it runs this test program again, as the test
+//! [`service`]. Every process that a test starts gets a mark in its
+//! environment, so the test can find any that are left.
 
+use std::fmt::Write as _;
 use std::fs;
-use std::net::TcpListener;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -17,13 +21,14 @@ use std::time::{Duration, Instant};
 const UNBLAME: &str = env!("CARGO_BIN_EXE_unblame");
 const MARK: &str = "UNBLAME_TEST_MARK";
 
+/// A service that accepts connections and prints its address.
+const READY: &str = "unblame-demo stock v1";
+
 /// A folder of the test's own, with the config file and a temporary folder
 /// for unblame. It is removed at the end.
 struct Test {
     dir: PathBuf,
     mark: String,
-    /// Holds a port open, so a service can print its address and be ready.
-    listener: TcpListener,
 }
 
 impl Test {
@@ -32,33 +37,36 @@ impl Test {
         let dir = std::env::temp_dir().join(format!("unblame-cli-test-{mark}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("tmp")).unwrap();
-        Self {
-            dir,
-            mark,
-            listener: TcpListener::bind("127.0.0.1:0").unwrap(),
-        }
+        Self { dir, mark }
     }
 
-    /// The address of the listener, which counts as a ready service.
-    fn ready(&self) -> String {
-        self.listener.local_addr().unwrap().to_string()
-    }
-
-    /// Writes the config file. `READY` in the text becomes the address of the
-    /// listener.
+    /// Writes the config file. `READY` in the text becomes the command of a
+    /// service that is ready at once.
     fn config(&self, text: &str) -> PathBuf {
         let path = self.dir.join("unblame.conf");
-        fs::write(&path, text.replace("READY", &self.ready())).unwrap();
+        fs::write(&path, text.replace("READY", READY)).unwrap();
         path
     }
 
+    /// Runs unblame, with the demo on the `PATH`.
     fn command(&self, args: &[&str]) -> Command {
+        // `cargo test` builds the demo too, because the demo has tests.
+        let demo = Path::new(UNBLAME).with_file_name("unblame-demo");
+        assert!(
+            demo.exists(),
+            "{} is missing. Build it with `cargo build -p unblame-demo`.",
+            demo.display()
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut folders = vec![demo.parent().unwrap().to_owned()];
+        folders.extend(std::env::split_paths(&path));
         let mut command = Command::new(UNBLAME);
         command
             .args(args)
             .current_dir(&self.dir)
             .env(MARK, &self.mark)
-            .env("TMPDIR", self.dir.join("tmp"));
+            .env("TMPDIR", self.dir.join("tmp"))
+            .env("PATH", std::env::join_paths(folders).unwrap());
         command
     }
 
@@ -153,6 +161,258 @@ fn script(path: &Path, text: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// The settings of [`service`], from the environment.
+const LISTEN: &str = "UNBLAME_TEST_LISTEN";
+const PROBE: &str = "UNBLAME_TEST_PROBE";
+const REPORT: &str = "UNBLAME_TEST_REPORT";
+
+/// A shell command that runs [`service`]: it sets its settings and runs this
+/// test program again with that one test. `settings` are like `A=1 B=2`.
+fn service_command(settings: &str) -> String {
+    let program = std::env::current_exe().unwrap();
+    format!(
+        "exec env {settings} '{}' --exact service --quiet",
+        program.display()
+    )
+}
+
+/// Not a test of its own, but a service for the other tests. Without its
+/// settings it does nothing. With them, it first tries to connect to each
+/// address in `UNBLAME_TEST_PROBE` and writes how that went to the file
+/// `UNBLAME_TEST_REPORT`. Then it listens on the port `UNBLAME_TEST_LISTEN`
+/// until its input closes.
+#[test]
+fn service() {
+    let Ok(port) = std::env::var(LISTEN) else {
+        return;
+    };
+    if let (Ok(targets), Ok(report)) = (std::env::var(PROBE), std::env::var(REPORT)) {
+        let mut text = String::new();
+        for target in targets.split_whitespace() {
+            let address: SocketAddr = target.parse().unwrap();
+            let _ = match TcpStream::connect_timeout(&address, Duration::from_secs(2)) {
+                Ok(_) => writeln!(text, "{target} connected"),
+                Err(error) => writeln!(text, "{target} failed: {error}"),
+            };
+        }
+        fs::write(report, text).unwrap();
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port.parse().unwrap())).unwrap();
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    drop(listener);
+}
+
+/// The address of this machine on its network, if it has one.
+fn machine_address() -> Option<IpAddr> {
+    // Connecting a UDP socket sends nothing. It only picks the route.
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// How many connections arrive at the listener within half a second.
+fn arrived(listener: &TcpListener) -> usize {
+    listener.set_nonblocking(true).unwrap();
+    let mut count = 0;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(500) {
+        match listener.accept() {
+            Ok(_) => count += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    count
+}
+
+#[test]
+fn a_service_in_a_copy_reaches_only_the_copy() {
+    let test = Test::new("network");
+    // Another program on this machine, on every address of it.
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut outside = vec![format!("127.0.0.1:{port}")];
+    if let Some(ip) = machine_address() {
+        outside.push(SocketAddr::new(ip, port).to_string());
+    }
+    // An address of another machine, which no real network uses.
+    outside.push("192.0.2.1:80".to_owned());
+    let report = test.dir.join("report");
+
+    // Outside unblame, the same service reaches the program, so the test can
+    // fail.
+    let here = outside[..outside.len() - 1].join(" ");
+    let status = Command::new("sh")
+        .args([
+            "-c",
+            &service_command(&format!(
+                "{LISTEN}=0 {PROBE}='{here}' {REPORT}='{}'",
+                report.display()
+            )),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let found = fs::read_to_string(&report).unwrap();
+    assert_eq!(
+        found.matches(" connected\n").count(),
+        outside.len() - 1,
+        "{found}"
+    );
+    assert_eq!(arrived(&listener), outside.len() - 1);
+    fs::remove_file(&report).unwrap();
+
+    // In a copy, b calls a, the program on this machine, and the other one.
+    script(
+        &test.dir.join("probe.sh"),
+        &format!(
+            "#!/bin/sh\n{}\n",
+            service_command(&format!(
+                "{LISTEN}=\"$1\" {PROBE}=\"$2 {}\" {REPORT}='{}'",
+                outside.join(" "),
+                report.display()
+            ))
+        ),
+    );
+    test.config(
+        "entry = b\n\
+         [a]\n\
+         new = READY\n\
+         address = printed\n\
+         [b]\n\
+         new = ./probe.sh {port} {a}\n",
+    );
+    test.run(&["check"]).assert(
+        0,
+        &["  b  ready at 127.0.0.1:", "no change to test yet"],
+        &[],
+    );
+    let found = fs::read_to_string(&report).unwrap();
+    let lines: Vec<&str> = found.lines().collect();
+    assert_eq!(lines.len(), outside.len() + 1, "{found}");
+    assert!(lines[0].ends_with(" connected"), "b reaches a: {found}");
+    for (line, target) in lines[1..].iter().zip(&outside) {
+        assert!(line.starts_with(&format!("{target} failed: ")), "{found}");
+    }
+    assert_eq!(arrived(&listener), 0, "nothing arrived from the copy");
+    test.assert_clean();
+}
+
+#[test]
+fn the_printed_address_leads_into_the_copy() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let test = Test::new("way-in");
+    // b never gets ready, so the copy runs until the test stops it.
+    test.config(
+        "entry = b\n\
+         wait = 60\n\
+         [a]\n\
+         new = READY\n\
+         address = printed\n\
+         [b]\n\
+         new = sh -c 'touch \"$0/b-started\"; exec sleep 600' {here} {port}\n",
+    );
+    let mut unblame = test
+        .command(&["check"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(unblame.stdout.take().unwrap());
+    let address = loop {
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0, "no address");
+        if let Some(rest) = line.trim().strip_prefix("a  ready at ") {
+            break rest.split(' ').next().unwrap().to_owned();
+        }
+    };
+    // The demo's stock service answers like a web server, and closes.
+    let mut stream = TcpStream::connect(&address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"GET /stock HTTP/1.1\r\nhost: a\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 "), "{reply}");
+    // Kill only when b runs and the guard knows it. A service that unblame
+    // has started but not yet told the guard about stays, a known limit.
+    let started = test.dir.join("b-started");
+    assert!(wait_until(Duration::from_secs(10), || started.exists()));
+    // unblame, the guard, the holder of the network namespace, a and b.
+    assert!(
+        wait_until(Duration::from_secs(10), || test.left().len() == 5),
+        "{:?}",
+        test.left()
+    );
+    unblame.kill().unwrap();
+    unblame.wait().unwrap();
+    test.assert_clean();
+}
+
+/// Whether this system lets a normal user make a network namespace.
+fn namespaces_allowed() -> bool {
+    Command::new("unshare")
+        .args(["--user", "--net", "true"])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[test]
+fn no_service_starts_if_the_system_allows_no_namespace() {
+    let test = Test::new("refused");
+    test.config(
+        "entry = a\n\
+         [a]\n\
+         new = sh -c 'touch \"$0/started\"; exec sleep 600' {here} {port}\n",
+    );
+    let mut command = test.command(&["check"]);
+    // Inside a user namespace of the test's own, the test may set how many
+    // more can be made, and sets it to none. On a system that allows no
+    // namespace at all, unblame runs as it is.
+    if namespaces_allowed() {
+        let unblame = command;
+        command = Command::new("unshare");
+        command
+            .args([
+                "--user",
+                "--map-root-user",
+                "sh",
+                "-c",
+                "echo 0 > /proc/sys/user/max_user_namespaces && exec \"$0\" check",
+                UNBLAME,
+            ])
+            .current_dir(&test.dir)
+            .envs(
+                unblame
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            );
+    }
+    let run = Run(command.output().unwrap());
+    run.assert(
+        1,
+        &[],
+        &[
+            "error: could not give the copy a network namespace of its own: could not make a user and network namespace: ",
+            "To check, run `unshare --user --net true` without sudo",
+            "CONFIG.md#no-calls-to-other-machines",
+        ],
+    );
+    assert!(!run.stdout().contains("ready"), "{}", run.stdout());
+    assert!(!run.stderr().contains("It printed"), "{}", run.stderr());
+    assert!(!test.dir.join("started").exists(), "a service started");
+    test.assert_clean();
+}
+
 #[test]
 fn help_version_and_a_wrong_command_line() {
     let test = Test::new("help");
@@ -199,22 +459,8 @@ fn a_mistake_in_the_file_names_the_file_and_the_line() {
 #[test]
 fn the_demo_shop_starts_and_stops() {
     let test = Test::new("demo");
-    // `cargo test` builds the demo too, because the demo has tests.
-    let demo = Path::new(UNBLAME).with_file_name("unblame-demo");
-    assert!(
-        demo.exists(),
-        "{} is missing. Build it with `cargo build -p unblame-demo`.",
-        demo.display()
-    );
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut folders = vec![demo.parent().unwrap().to_owned()];
-    folders.extend(std::env::split_paths(&path));
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("demo.conf");
-    let run = Run(test
-        .command(&["check", "--config", config.to_str().unwrap()])
-        .env("PATH", std::env::join_paths(folders).unwrap())
-        .output()
-        .unwrap());
+    let run = test.run(&["check", "--config", config.to_str().unwrap()]);
     run.assert(
         0,
         &[
@@ -259,7 +505,7 @@ fn a_service_that_stops_early_is_named_with_its_output() {
     test.config(
         "entry = shop\n\
          [stock]\n\
-         new = sh -c 'echo READY; exec sleep 600'\n\
+         new = READY\n\
          address = printed\n\
          [shop]\n\
          new = sh -c 'echo starting; echo no database >&2; exit 3' sh {port}\n",
@@ -291,7 +537,7 @@ fn a_service_that_never_gets_ready_is_named_and_stopped() {
         "entry = shop\n\
          wait = 1\n\
          [stock]\n\
-         new = sh -c 'echo READY; exec sleep 600'\n\
+         new = READY\n\
          address = printed\n\
          [shop]\n\
          new = sh -c 'echo calls $0; exec sleep 600' {stock} {port}\n",
@@ -304,7 +550,7 @@ fn a_service_that_never_gets_ready_is_named_and_stopped() {
         &[
             "`shop` did not accept connections on 127.0.0.1:",
             "within 1 second. Check that it listens",
-            &format!("  | calls {}", test.ready()),
+            "  | calls 127.0.0.1:",
         ],
     );
     assert!(
@@ -347,7 +593,7 @@ fn the_old_versions_are_checked_too() {
     test.config(
         "entry = a\n\
          [a]\n\
-         new = sh -c 'echo READY; exec sleep 600'\n\
+         new = READY\n\
          old = sh -c 'echo old is broken; exit 4'\n\
          address = printed\n",
     );
@@ -361,7 +607,7 @@ fn the_old_versions_are_checked_too() {
     );
     test.assert_clean();
 
-    test.config("entry = a\n[a]\nnew = sh -c 'echo READY; exec sleep 600'\naddress = printed\n");
+    test.config("entry = a\n[a]\nnew = READY\naddress = printed\n");
     test.run(&["check"])
         .assert(0, &["no change to test yet"], &[]);
     test.assert_clean();
@@ -374,10 +620,10 @@ fn a_service_that_stops_after_it_was_ready_is_an_error() {
     test.config(
         "entry = b\n\
          [a]\n\
-         new = sh -c 'echo READY; sleep 1; echo bye'\n\
+         new = sh -c 'exec 3<&0; READY <&3 & sleep 1; echo bye'\n\
          address = printed\n\
          [b]\n\
-         new = sh -c 'sleep 2; echo READY; exec sleep 600'\n\
+         new = sh -c 'sleep 2; exec READY'\n\
          address = printed\n",
     );
     test.run(&["check"]).assert(
@@ -397,16 +643,18 @@ fn placeholders_folders_and_saved_files() {
     let here = &test.dir;
     fs::create_dir_all(here.join("saved/inner")).unwrap();
     fs::write(here.join("saved/inner/stock.txt"), "20 laptops").unwrap();
-    // a takes its port from unblame. It tells the test, which then listens
-    // on that port for it.
+    // a takes its port from unblame, tells the test, and listens on it.
     script(
         &here.join("bin/a.sh"),
-        "#!/bin/sh\necho \"$2\" > \"$1/a-port\"\nexec sleep 600\n",
+        &format!(
+            "#!/bin/sh\necho \"$2\" > \"$1/a-port\"\n{}\n",
+            service_command(&format!("{LISTEN}=\"$2\""))
+        ),
     );
-    // b shows what it got, then prints a ready address.
+    // b shows what it got, then runs the ready service it was given.
     script(
         &here.join("bin/b.sh"),
-        "#!/bin/sh\n{ pwd; echo \"$2\"; echo \"$3\"; cat inner/stock.txt; echo; } > \"$1/b-saw\"\necho \"$4\"\nexec sleep 600\n",
+        "#!/bin/sh\n{ pwd; echo \"$2\"; echo \"$3\"; cat inner/stock.txt; echo; } > \"$1/b-saw\"\nshift 3\nexec \"$@\"\n",
     );
     let config = test.config(
         "entry = b\n\
@@ -419,19 +667,9 @@ fn placeholders_folders_and_saved_files() {
     );
     // From another folder, so that ./bin is found next to the config file.
     let mut command = test.command(&["check", "-c", config.to_str().unwrap()]);
-    let child = command
-        .current_dir("/")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let port_file = here.join("a-port");
-    assert!(wait_until(Duration::from_secs(10), || {
-        fs::read_to_string(&port_file).is_ok_and(|text| text.ends_with('\n'))
-    }));
-    let port = fs::read_to_string(&port_file).unwrap().trim().to_owned();
-    let _a = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
-    let run = Run(child.wait_with_output().unwrap());
+    let run = Run(command.current_dir("/").output().unwrap());
+    let port = fs::read_to_string(here.join("a-port")).unwrap();
+    let port = port.trim();
     run.assert(
         0,
         &[
@@ -476,7 +714,7 @@ fn start_waiting(test: &Test, own_group: bool) -> std::process::Child {
         "entry = b\n\
          wait = 60\n\
          [a]\n\
-         new = sh -c 'echo READY; exec sleep 600'\n\
+         new = READY\n\
          address = printed\n\
          [b]\n\
          new = sh -c 'echo started > \"$0/b-started\"; exec sleep 600' {here} {port}\n",
@@ -489,9 +727,9 @@ fn start_waiting(test: &Test, own_group: bool) -> std::process::Child {
     let child = command.spawn().unwrap();
     let started = test.dir.join("b-started");
     assert!(wait_until(Duration::from_secs(10), || started.exists()));
-    // unblame, the guard, a and b.
+    // unblame, the guard, the holder of the network namespace, a and b.
     assert!(
-        wait_until(Duration::from_secs(10), || test.left().len() == 4),
+        wait_until(Duration::from_secs(10), || test.left().len() == 5),
         "{:?}",
         test.left()
     );

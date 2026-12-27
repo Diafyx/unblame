@@ -1,16 +1,22 @@
 //! Finds which change caused a failure, by replaying the recorded traffic with
 //! one change undone at a time.
 //!
-//! The first replay has nothing undone, and every request must get the same
-//! status as in the recording. If one does not, the copy does not behave like
-//! the real services did, so nothing it shows about a change can be trusted.
-//! Every result is then [`Verdict::CannotTell`].
+//! Every replay runs several times, each time against a fresh copy, because a
+//! failure that comes and goes can make the wrong change look like the cause.
+//! The `times` argument of [`judge`] says how often. [`DEFAULT_TIMES`] is the
+//! safe choice.
 //!
-//! After that there is one replay for each change, with only that change
+//! First the traffic is replayed with nothing undone, and every request must
+//! get the same status as in the recording, every time. If one does not, the
+//! copy does not behave like the real services did, so nothing it shows about
+//! a change can be trusted. Every result is then [`Verdict::CannotTell`].
+//!
+//! After that the traffic is replayed for each change, with only that change
 //! undone:
 //!
 //! | With the change undone | Verdict |
 //! |---|---|
+//! | The replays do not agree | [`Verdict::CannotTell`], and the failure is unstable |
 //! | At least one failed request works | [`Verdict::Confirmed`] |
 //! | Every failed request fails as before, and nothing else goes wrong | [`Verdict::RuledOut`] |
 //! | No failed request works, but something goes wrong in a new way | [`Verdict::CannotTell`] |
@@ -20,10 +26,15 @@
 //! a status such as `404`, is not counted as fixed, because it may never have
 //! reached the part that fails.
 //!
+//! Two replays agree if every request is fixed in both or in neither, and goes
+//! wrong in a new way in both or in neither. The exact status may differ: `200`
+//! and `201` both work.
+//!
 //! What the result can and cannot tell:
 //!
-//! - Each replay runs once. A failure that comes and goes can give a wrong
-//!   result.
+//! - A failure that comes and goes can still give a wrong result if it happens
+//!   to behave the same way in every replay. More replays make this less
+//!   likely, but each one starts a fresh copy, so judging takes longer.
 //! - If two changes each cause the failure on their own, undoing one of them
 //!   fixes nothing. Both are ruled out, and the report says that no single
 //!   change fixes every failed request.
@@ -34,7 +45,7 @@
 //! ```
 //! use std::net::TcpListener;
 //! use unblame_http::{Request, Response};
-//! use unblame_judge::{Verdict, judge};
+//! use unblame_judge::{DEFAULT_TIMES, Verdict, judge};
 //! use unblame_record::Exchange;
 //!
 //! // Normally this comes from `unblame_record::load`.
@@ -57,9 +68,10 @@
 //!     Ok((address, ()))
 //! };
 //!
-//! let report = judge(&recording, "shop", &["stock", "payment"], start)?;
+//! let report = judge(&recording, "shop", &["stock", "payment"], DEFAULT_TIMES, start)?;
 //! assert_eq!(report.results[0].verdict, Verdict::RuledOut);
 //! assert_eq!(report.results[1].verdict, Verdict::Confirmed);
+//! assert_eq!(report.results[1].replays, DEFAULT_TIMES);
 //! assert!(report.to_string().ends_with("The cause is payment."));
 //! # Ok::<(), std::io::Error>(())
 //! ```
@@ -69,6 +81,13 @@ use std::io;
 use std::net::SocketAddr;
 use unblame_record::Exchange;
 use unblame_replay::{Answer, Reply, failed};
+
+/// How many times [`judge`] replays the traffic with nothing undone, and for
+/// each change, unless told otherwise.
+///
+/// 3 finds a failure that comes and goes every second time, and keeps the
+/// number of copies small. A failure that comes back more rarely needs more.
+pub const DEFAULT_TIMES: usize = 3;
 
 /// What the replays say about one change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,10 +118,17 @@ pub struct Tested {
     pub change: String,
     /// What the replays say about it.
     pub verdict: Verdict,
-    /// How many failed requests work with the change undone.
+    /// How many failed requests work in every replay with the change undone.
     pub fixed: usize,
-    /// How many requests go wrong in a way they did not in the recording.
+    /// How many requests go wrong in a way they did not in the recording, in
+    /// at least one replay with the change undone.
     pub new_problems: usize,
+    /// How many replays with the change undone the result is based on. It is 0
+    /// if the change was not tested.
+    pub replays: usize,
+    /// Whether the replays with the change undone did not agree. The verdict
+    /// is then [`Verdict::CannotTell`].
+    pub unstable: bool,
 }
 
 /// The result of [`judge`]. Its text form is made for people to read.
@@ -112,8 +138,12 @@ pub struct Report {
     pub requests: usize,
     /// How many of them failed in the recording.
     pub failures: usize,
-    /// How many requests got another status than in the recording when nothing
-    /// was undone. If this is not 0, no change was tested.
+    /// How many replays with nothing undone ran. They stop at the first one
+    /// that does not match the recording.
+    pub baseline: usize,
+    /// How many requests got another status than in the recording, in the
+    /// last replay with nothing undone. If this is not 0, no change was
+    /// tested.
     pub mismatches: usize,
     /// One result for each change, in the order the changes were given.
     pub results: Vec<Tested>,
@@ -126,9 +156,17 @@ impl Report {
     pub fn causes(&self) -> Vec<&str> {
         self.results
             .iter()
-            .filter(|tested| tested.fixed == self.failures)
+            .filter(|tested| tested.verdict == Verdict::Confirmed && tested.fixed == self.failures)
             .map(|tested| tested.change.as_str())
             .collect()
+    }
+
+    /// Whether the replays showed a failure that comes and goes: with nothing
+    /// undone, or with one of the changes undone.
+    #[must_use]
+    pub fn unstable(&self) -> bool {
+        (self.mismatches > 0 && self.baseline > 1)
+            || self.results.iter().any(|tested| tested.unstable)
     }
 }
 
@@ -137,45 +175,65 @@ impl fmt::Display for Report {
         let Self {
             requests,
             failures,
+            baseline,
             mismatches,
             results,
         } = self;
         writeln!(f, "{failures} of {requests} recorded requests failed.")?;
 
         if *mismatches > 0 {
-            writeln!(
+            write!(
                 f,
-                "With nothing undone, {mismatches} of {requests} requests do not get the recorded status."
+                "With nothing undone, {mismatches} of {requests} requests do not get the recorded status"
             )?;
+            if *baseline > 1 {
+                writeln!(
+                    f,
+                    " in replay {baseline}. An earlier replay matched, so the failure is unstable."
+                )?;
+            } else {
+                writeln!(f, ".")?;
+            }
             for tested in results {
                 writeln!(f, "  {}: {}", tested.change, tested.verdict)?;
             }
             return f.write_str(
-                "A change can be tested only if the first replay matches the recording.",
+                "A change can be tested only if every replay with nothing undone matches the recording.",
             );
         }
 
-        writeln!(f, "With nothing undone, the same requests fail again.")?;
+        writeln!(
+            f,
+            "With nothing undone, the same requests fail again ({}).",
+            Replays(*baseline)
+        )?;
         for tested in results {
             let Tested {
                 change,
                 verdict,
                 fixed,
                 new_problems,
+                replays,
+                unstable,
             } = tested;
-            write!(
-                f,
-                "  {change}: {verdict}, undoing it fixes {fixed} of {failures} failed requests"
-            )?;
-            if *new_problems > 0 {
-                write!(
-                    f,
-                    ", but {new_problems} of {requests} requests go wrong in a new way"
-                )?;
+            write!(f, "  {change}: {verdict}, ")?;
+            if *unstable {
+                f.write_str("the replays do not agree, so the failure is unstable")?;
+            } else {
+                write!(f, "undoing it fixes {fixed} of {failures} failed requests")?;
+                if *new_problems > 0 {
+                    write!(
+                        f,
+                        ", but {new_problems} of {requests} requests go wrong in a new way"
+                    )?;
+                }
             }
-            writeln!(f)?;
+            writeln!(f, " ({})", Replays(*replays))?;
         }
         match self.causes()[..] {
+            [] if self.unstable() => {
+                f.write_str("No cause is named, because the failure is unstable.")
+            }
             [] => f.write_str(
                 "No single change fixes every failed request. \
                  Several changes may cause the failure together, or the cause is not listed.",
@@ -190,27 +248,42 @@ impl fmt::Display for Report {
     }
 }
 
-/// Replays the requests to `service` once with nothing undone, then once for
-/// each change with only that change undone.
+/// A number of replays, as text.
+struct Replays(usize);
+
+impl fmt::Display for Replays {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            1 => f.write_str("1 replay"),
+            times => write!(f, "{times} replays"),
+        }
+    }
+}
+
+/// Replays the requests to `service` `times` times with nothing undone, then
+/// `times` times for each change with only that change undone.
 ///
 /// `start` starts a fresh copy of the services, with one change undone or with
 /// none. It returns the address customers call, and a value that keeps the copy
 /// running. That value is dropped after the replay, before the next copy
 /// starts.
 ///
-/// If the first replay does not match the recording, there are no more
-/// replays.
+/// There are fewer replays when more cannot change the result. If a replay
+/// with nothing undone does not match the recording, there are no more
+/// replays. If two replays of a change do not agree, that change is not
+/// replayed again.
 ///
 /// # Errors
 ///
 /// Returns an error of kind [`io::ErrorKind::InvalidInput`], and starts
-/// nothing, if there are no changes, or if the recording has no failed request
-/// to `service`. Also returns the first error from `start` or from
-/// [`unblame_replay::replay`].
+/// nothing, if `times` is 0, if there are no changes, or if the recording has
+/// no failed request to `service`. Also returns the first error from `start` or
+/// from [`unblame_replay::replay`].
 pub fn judge<C: fmt::Display, Running>(
     recording: &[Exchange],
     service: &str,
     changes: &[C],
+    times: usize,
     mut start: impl FnMut(Option<&C>) -> io::Result<(SocketAddr, Running)>,
 ) -> io::Result<Report> {
     let replies: Vec<_> = recording
@@ -219,6 +292,11 @@ pub fn judge<C: fmt::Display, Running>(
         .map(|exchange| &exchange.reply)
         .collect();
     let failures = replies.iter().filter(|reply| failed(reply)).count();
+    if times == 0 {
+        return Err(invalid(
+            "the number of replays must be at least 1".to_owned(),
+        ));
+    }
     if failures == 0 {
         return Err(invalid(format!(
             "the recording has no failed request to {service}"
@@ -232,48 +310,77 @@ pub fn judge<C: fmt::Display, Running>(
         let (address, _running) = start(undone)?;
         unblame_replay::replay(recording, service, address)
     };
-    let first = replay(None)?;
-    let mismatches = first.iter().filter(|answer| !same_status(answer)).count();
+    let mut baseline = 0;
+    let mut mismatches = 0;
+    while baseline < times && mismatches == 0 {
+        let answers = replay(None)?;
+        baseline += 1;
+        mismatches = answers.iter().filter(|answer| !same_status(answer)).count();
+    }
 
     let mut results = Vec::new();
     for change in changes {
-        let (verdict, fixed, new_problems) = if mismatches > 0 {
-            (Verdict::CannotTell, 0, 0)
-        } else {
-            weigh(&replay(Some(change))?)
-        };
-        results.push(Tested {
-            change: change.to_string(),
-            verdict,
-            fixed,
-            new_problems,
-        });
+        let mut runs = Vec::new();
+        if mismatches == 0 {
+            runs.push(outcomes(&replay(Some(change))?));
+            while runs.len() < times && runs.iter().all(|run| *run == runs[0]) {
+                runs.push(outcomes(&replay(Some(change))?));
+            }
+        }
+        results.push(weigh(change.to_string(), &runs));
     }
     Ok(Report {
         requests: replies.len(),
         failures,
+        baseline,
         mismatches,
         results,
     })
 }
 
-/// Decides what one replay says about the change that was undone in it. Also
-/// returns the number of fixed requests and of new problems.
-fn weigh(answers: &[Answer]) -> (Verdict, usize, usize) {
-    let fixed = answers
+/// What one replay with a change undone shows about one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Outcome {
+    /// It failed in the recording, and works now.
+    fixed: bool,
+    /// It does not work, and its status is not the one in the recording.
+    new_problem: bool,
+}
+
+fn outcomes(answers: &[Answer]) -> Vec<Outcome> {
+    answers
         .iter()
-        .filter(|answer| failed(&answer.recorded) && works(&answer.replayed))
+        .map(|answer| Outcome {
+            fixed: failed(&answer.recorded) && works(&answer.replayed),
+            new_problem: !works(&answer.replayed) && !same_status(answer),
+        })
+        .collect()
+}
+
+/// Decides what the replays of one change say. `runs` has the outcomes of each
+/// replay, and is empty if the change was not tested.
+fn weigh(change: String, runs: &[Vec<Outcome>]) -> Tested {
+    let requests = runs.first().map_or(0, Vec::len);
+    let fixed = (0..requests)
+        .filter(|&request| runs.iter().all(|run| run[request].fixed))
         .count();
-    let new_problems = answers
-        .iter()
-        .filter(|answer| !works(&answer.replayed) && !same_status(answer))
+    let new_problems = (0..requests)
+        .filter(|&request| runs.iter().any(|run| run[request].new_problem))
         .count();
-    let verdict = match (fixed, new_problems) {
-        (0, 0) => Verdict::RuledOut,
-        (0, _) => Verdict::CannotTell,
-        _ => Verdict::Confirmed,
+    let unstable = runs.iter().any(|run| *run != runs[0]);
+    let verdict = match (runs.is_empty() || unstable, fixed, new_problems) {
+        (true, ..) | (false, 0, 1..) => Verdict::CannotTell,
+        (false, 0, 0) => Verdict::RuledOut,
+        (false, ..) => Verdict::Confirmed,
     };
-    (verdict, fixed, new_problems)
+    Tested {
+        change,
+        verdict,
+        fixed,
+        new_problems,
+        replays: runs.len(),
+        unstable,
+    }
 }
 
 /// Whether the customer got what they asked for.

@@ -25,14 +25,14 @@ It ends with the result:
 ```text
 Undoing one update at a time
 2 of 6 recorded requests failed.
-With nothing undone, the same requests fail again.
-  shop v2: ruled out, undoing it fixes 0 of 2 failed requests
-  stock v2: ruled out, undoing it fixes 0 of 2 failed requests
-  payment v2: confirmed by replay, undoing it fixes 2 of 2 failed requests
+With nothing undone, the same requests fail again (3 replays).
+  shop v2: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+  stock v2: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+  payment v2: confirmed by replay, undoing it fixes 2 of 2 failed requests (3 replays)
 The cause is payment v2.
 ```
 
-If the first replay does not match the recording, every result is "cannot tell" instead of a guess.
+Every replay runs three times, each time against a fresh copy. If the replays with nothing undone do not match the recording, or the replays of a change do not agree, the result is "cannot tell" instead of a guess.
 
 The steps also run one by one. This keeps the recording, in the [recording file format](crates/record/FORMAT.md), finds the cause in it, and shows every order with payment back on its old version:
 

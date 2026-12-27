@@ -17,7 +17,7 @@ const TYPES: &[&str] = &[
 
 /// The areas, without the `area/` prefix. They are also the title scopes.
 const AREAS: &[&str] = &[
-    "core", "http", "record", "replay", "judge", "cli", "demo", "ci", "docs", "release",
+    "core", "http", "record", "replay", "judge", "cli", "netns", "demo", "ci", "docs", "release",
 ];
 
 /// The scope for dependency updates, which have no area of their own.

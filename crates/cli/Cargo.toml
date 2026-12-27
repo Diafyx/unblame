@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 unblame-judge = { path = "../judge" }
+unblame-netns = { path = "../netns" }
 unblame-record = { path = "../record" }
 unblame-replay = { path = "../replay" }
 

@@ -68,8 +68,40 @@ The program is found like this:
 
 unblame starts the services many times: once as they run now, and once for each change it tests. Every time is a fresh copy:
 
-- **Its own ports.** unblame picks free ports from 10000 up to the ports the system uses for outgoing connections. Another program could still take a port between the moment unblame picks it and the moment the service starts listening. Then the service fails to start, and the check says so.
+- **Its own network.** The services of a copy share a network of their own, so they reach each other and nothing else. `unblame record` is the one exception. See [below](#no-calls-to-other-machines).
+- **Its own ports.** unblame picks free ports from 10000 up to the ports the system uses for outgoing connections. In a copy's own network, no other program can take them. When recording, another program could still take a port between the moment unblame picks it and the moment the service starts listening. Then the service fails to start, and unblame says so.
 - **Its own folder.** Each service runs in an empty folder of its own, which is also `{dir}`. Paths in arguments, like `--data ./data`, start there. unblame removes the folder when it stops the copy.
 - **Nothing left behind.** Each service runs in a process group of its own. To stop it, unblame closes its standard input, asks the whole group to stop, waits 5 seconds, and then kills what is left. A small helper process does the same if unblame itself is stopped, by Ctrl-C or even by `kill -9`.
 
-What is not separate yet: a service in a copy can still reach other programs and machines, for example a real payment provider. Do not use unblame with services that can do harm that way.
+## No calls to other machines
+
+A copy must never reach a real system, such as a real payment provider. So unblame runs every copy that `unblame check` and `unblame judge` start in a Linux network namespace of its own. It has only the loopback interface, with the addresses `127.0.0.1` and `::1`:
+
+- The services of one copy reach each other there, at the addresses that unblame puts in their commands.
+- A call to another machine, or to another program on this machine, fails at once, as if there were no network. Nothing leaves the copy.
+- unblame reaches the services through a small helper process, which makes the namespace and passes unblame's connections in. The address that `unblame check` prints for a service is the way in from outside, not the address the service listens on.
+- The services keep your user id and get no extra rights. unblame needs no root rights for this.
+
+`unblame record` is different: it runs your services as they really run, on the network of this machine, because it records real traffic. Its recorders run in unblame, outside any namespace.
+
+What the namespace does not stop:
+
+- Calls that do not use the network, such as a Unix socket in a folder the service can open, like the socket of a local database. Do not give a copy access to sockets of real systems.
+- Files. A service can still read and write every file that you can.
+
+A service that needs another machine to start, for example to look up a name, does not start in a copy. `unblame check` shows that.
+
+### Check that your system allows it
+
+A normal user may make a network namespace inside a user namespace of their own, if the system allows it. To check, run this without sudo:
+
+```sh
+unshare --user --net true
+```
+
+If it prints nothing, it works. If unblame cannot make the namespace, it stops before any service starts, and says why. Common reasons:
+
+- **Ubuntu 23.10 and later** limit user namespaces with AppArmor. `sysctl kernel.apparmor_restrict_unprivileged_userns` then shows 1. An administrator can allow them for every program with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, which lasts until the next restart and makes the whole system less strict. Or they can allow them for unblame alone with an AppArmor profile, as [Ubuntu explains](https://discourse.ubuntu.com/t/understanding-apparmor-user-namespace-restriction/58007).
+- `sysctl user.max_user_namespaces` shows 0.
+- On some Debian systems, `sysctl kernel.unprivileged_userns_clone` shows 0.
+- A container may not allow it.

@@ -8,6 +8,7 @@ version = "0.0.0"
 dependencies = [
  "unblame-http",
  "unblame-judge",
+ "unblame-netns",
  "unblame-record",
  "unblame-replay",
 ]
@@ -34,6 +35,10 @@ dependencies = [
  "unblame-record",
  "unblame-replay",
 ]
+
+[[package]]
+name = "unblame-netns"
+version = "0.0.0"
 
 [[package]]
 name = "unblame-record"

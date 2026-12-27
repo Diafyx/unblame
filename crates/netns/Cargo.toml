@@ -1,0 +1,19 @@
+[package]
+name = "unblame-netns"
+description = "Runs programs in a network namespace of their own"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+# The test starts copies of itself as the holder and as programs inside the
+# namespace, so it has its own main function.
+[[test]]
+name = "namespace"
+harness = false
+
+[lints]
+workspace = true

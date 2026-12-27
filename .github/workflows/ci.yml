@@ -120,6 +120,16 @@ jobs:
       - name: Install the oldest supported Rust
         if: matrix.toolchain == 'msrv'
         run: rustup toolchain install "$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)" --profile minimal
+      # unblame runs every copy of the services in a network namespace of its
+      # own, which a normal user can only make in a user namespace. Ubuntu
+      # 24.04 limits those with AppArmor, so allow them on this throwaway
+      # machine, and stop here if they still do not work.
+      - name: Allow user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare --user --net true
       - run: cargo xtask "$TASK"
 
   # Sets exactly one size/* label from the changed lines (files marked

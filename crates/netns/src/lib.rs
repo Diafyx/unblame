@@ -89,15 +89,25 @@ impl Namespace {
     /// If the holder cannot start, or the system does not allow the
     /// namespace. The error then says why.
     pub fn start(mut holder: Command) -> io::Result<Self> {
+        let secret = secret()?;
         let mut process = holder
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
-        let input = process.stdin.take();
+        let mut input = process.stdin.take();
+        // The secret goes to the holder through its input, never through
+        // output that could end up in a log.
+        let told = input
+            .as_mut()
+            .map(|input| input.write_all(format!("{secret}\n").as_bytes()));
         let line = process.stdout.take().map(first_line);
-        match open(&process, line) {
+        let opened = match told {
+            Some(Ok(())) => open(&process, line, secret),
+            _ => Err(io::Error::other("could not give the holder its secret")),
+        };
+        match opened {
             Ok((user, net, gateway)) => Ok(Self {
                 holder: process,
                 input,
@@ -157,17 +167,18 @@ impl Namespace {
 fn open(
     process: &Child,
     line: Option<mpsc::Receiver<String>>,
+    secret: String,
 ) -> io::Result<(File, File, Gateway)> {
     let line = line
         .and_then(|line| line.recv_timeout(START_WAIT).ok())
         .ok_or_else(|| io::Error::other("the holder of the namespace did not answer"))?;
-    let mut words = line.splitn(3, ' ');
-    let gateway = match (words.next(), words.next(), words.next()) {
-        (Some("ready"), Some(address), Some(secret)) => Gateway {
+    let mut words = line.splitn(2, ' ');
+    let gateway = match (words.next(), words.next()) {
+        (Some("ready"), Some(address)) => Gateway {
             address: address.parse().map_err(io::Error::other)?,
-            secret: secret.to_owned(),
+            secret,
         },
-        (Some("error"), _, _) => {
+        (Some("error"), _) => {
             return Err(io::Error::other(
                 line.trim_start_matches("error ").to_owned(),
             ));
@@ -337,13 +348,19 @@ impl Drop for Forward {
     }
 }
 
-/// The holder: makes the namespace, says so on its first line of output,
-/// and passes connections in until its input closes. Then the process ends.
+/// The holder: reads its secret from the first line of its input, makes the
+/// namespace, says so on its first line of output, and passes connections
+/// in until its input closes. Then the process ends.
 ///
 /// Call it first thing in the holder process, before any thread starts. If
 /// the system does not allow the namespace, the first line says why, and
 /// this returns.
 pub fn run_holder() {
+    let mut secret = String::new();
+    if io::stdin().read_line(&mut secret).is_err() || secret.trim_end().is_empty() {
+        return println!("error the holder got no secret");
+    }
+    let secret = secret.trim_end().to_owned();
     // Made before the namespace, so that it listens on this machine.
     let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
         Ok(listener) => listener,
@@ -356,11 +373,7 @@ pub fn run_holder() {
         Ok(address) => address,
         Err(error) => return println!("error could not read the address of the holder: {error}"),
     };
-    let secret = match secret() {
-        Ok(secret) => secret,
-        Err(error) => return println!("error could not read /dev/urandom: {error}"),
-    };
-    println!("ready {address} {secret}");
+    println!("ready {address}");
     thread::spawn(|| {
         let _ = io::copy(&mut io::stdin(), &mut io::sink());
         process::exit(0);

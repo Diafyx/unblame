@@ -5,6 +5,11 @@ version = 4
 [[package]]
 name = "unblame"
 version = "0.0.0"
+dependencies = [
+ "unblame-http",
+ "unblame-record",
+ "unblame-replay",
+]
 
 [[package]]
 name = "unblame-demo"

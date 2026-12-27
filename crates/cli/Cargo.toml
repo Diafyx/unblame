@@ -13,5 +13,12 @@ publish = false
 name = "unblame"
 path = "src/main.rs"
 
+[dependencies]
+unblame-record = { path = "../record" }
+unblame-replay = { path = "../replay" }
+
+[dev-dependencies]
+unblame-http = { path = "../http" }
+
 [lints]
 workspace = true

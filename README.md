@@ -51,6 +51,14 @@ cargo build -p unblame -p unblame-demo
 PATH="$PWD/target/debug:$PATH" unblame check --config crates/cli/demo.conf
 ```
 
+`unblame record` starts your services with a recorder in front of each one, and saves their traffic in a new file until you press Enter or Ctrl-C. Or it runs a command that sends the requests, and stops when the command ends. The command finds the address in `UNBLAME_ENTRY`:
+
+```sh
+PATH="$PWD/target/debug:$PATH" unblame record --config crates/cli/demo.conf shop.unblame
+```
+
+A service that sends nothing for 5 seconds counts as failed in the recording, so very slow services do not work yet.
+
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send a change. Report security issues privately, as [SECURITY.md](SECURITY.md) explains.

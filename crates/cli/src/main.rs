@@ -2,7 +2,8 @@
 //!
 //! It reads a config file that lists the services of a system and how to
 //! start each one. `unblame check` starts them all once, to show that the
-//! file works. Recording and finding the cause come next.
+//! file works. `unblame record` saves the traffic between them. Finding the
+//! cause comes next.
 //!
 //! Every service runs in a fresh copy: unblame picks free ports, gives each
 //! service a folder of its own, and stops everything again when it is done,
@@ -12,6 +13,7 @@ mod check;
 mod config;
 mod copy;
 mod guard;
+mod record;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -23,10 +25,18 @@ with one change undone at a time.
 
 Usage:
   unblame check [--config <file>]
+  unblame record [--config <file>] <recording> [-- <command>...]
 
 Commands:
   check   Start every service in the config file once, wait until each one
           accepts connections, and stop them again
+  record  Start the new version of every service, with a recorder in front
+          of each one, and save their traffic in <recording>, a new file.
+          Records until you press Enter or Ctrl-C. With a command, runs it
+          and stops when it ends. The command finds the address to send to
+          in UNBLAME_ENTRY. The recording holds everything the services
+          send, so keep it private. A service that sends nothing for 5
+          seconds counts as failed.
 
 Options:
   -c, --config <file>   The config file [default: unblame.conf]
@@ -50,6 +60,7 @@ enum Action {
     Help,
     Version,
     Check(PathBuf),
+    Record(record::Args),
     Guard,
 }
 
@@ -72,6 +83,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Action::Check(path) => check::run(&path),
+        Action::Record(args) => record::run(&args),
         Action::Guard => {
             guard::run();
             Ok(())
@@ -94,6 +106,8 @@ fn parse_args(args: &[OsString]) -> Result<Action, String> {
         Some("-h" | "--help" | "help") => Ok(Action::Help),
         Some("-V" | "--version") => Ok(Action::Version),
         Some(guard::COMMAND) if rest.is_empty() => Ok(Action::Guard),
+        Some("record") => Ok(record::parse(rest)?.map_or(Action::Help, Action::Record)),
+        Some(record::WORKER) => record::parse_worker(rest).map(Action::Record),
         Some("check") => {
             let mut config = None;
             let mut rest = rest.iter();
@@ -151,6 +165,15 @@ mod tests {
             Ok(Action::Check("x".into()))
         );
         assert_eq!(parse(&[guard::COMMAND]), Ok(Action::Guard));
+        assert_eq!(parse(&["record", "--help"]), Ok(Action::Help));
+        assert!(matches!(
+            parse(&["record", "a.unblame"]),
+            Ok(Action::Record(_))
+        ));
+        assert!(matches!(
+            parse(&[record::WORKER, "7", "a.unblame"]),
+            Ok(Action::Record(record::Args { group: Some(7), .. }))
+        ));
     }
 
     #[test]
@@ -172,7 +195,12 @@ mod tests {
     #[test]
     fn the_help_names_every_command_and_exit_code() {
         assert!(HELP.contains("unblame check"));
+        assert!(HELP.contains("unblame record"));
         assert!(!HELP.contains(guard::COMMAND), "the guard is internal");
+        assert!(
+            !HELP.contains(record::WORKER),
+            "the recording process is internal"
+        );
         for code in ["0 ", "1 ", "2 "] {
             assert!(HELP.contains(&format!("  {code}")), "{code}");
         }

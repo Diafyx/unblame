@@ -59,6 +59,15 @@ PATH="$PWD/target/debug:$PATH" unblame record --config crates/cli/demo.conf shop
 
 A service that sends nothing for 5 seconds counts as failed in the recording, so very slow services do not work yet.
 
+`unblame judge` finds the change that caused the failures in a recording. It replays the recording against fresh copies of your services: first as they run now, then with the old version of one service at a time:
+
+```sh
+PATH="$PWD/target/debug:$PATH" unblame-demo record shop.unblame
+PATH="$PWD/target/debug:$PATH" unblame judge --config crates/cli/demo.conf shop.unblame
+```
+
+It exits with 0 when it names a cause, 3 when it finds none, and 1 on an error. `unblame --help` lists every option.
+
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send a change. Report security issues privately, as [SECURITY.md](SECURITY.md) explains.

@@ -2,8 +2,8 @@
 //!
 //! It reads a config file that lists the services of a system and how to
 //! start each one. `unblame check` starts them all once, to show that the
-//! file works. `unblame record` saves the traffic between them. Finding the
-//! cause comes next.
+//! file works. `unblame record` saves the traffic between them, and
+//! `unblame judge` finds the change that caused the failures in a recording.
 //!
 //! Every service runs in a fresh copy: unblame picks free ports, gives each
 //! service a folder of its own, and stops everything again when it is done,
@@ -13,6 +13,7 @@ mod check;
 mod config;
 mod copy;
 mod guard;
+mod judge;
 mod record;
 
 use std::ffi::OsString;
@@ -26,6 +27,7 @@ with one change undone at a time.
 Usage:
   unblame check [--config <file>]
   unblame record [--config <file>] <recording> [-- <command>...]
+  unblame judge [--config <file>] [--replays <n>] <recording>
 
 Commands:
   check   Start every service in the config file once, wait until each one
@@ -37,16 +39,21 @@ Commands:
           in UNBLAME_ENTRY. The recording holds everything the services
           send, so keep it private. A service that sends nothing for 5
           seconds counts as failed.
+  judge   Replay a recording with the change to one service undone at a
+          time, and name the change that caused the failures
 
 Options:
   -c, --config <file>   The config file [default: unblame.conf]
+      --replays <n>     How many times judge runs each replay, from 1 to
+                        100 [default: 3]
   -h, --help            Show this help
   -V, --version         Show the version
 
 Exit codes:
-  0   Done, and no problem found
-  1   A problem with the config file or with a service
+  0   Done, and no problem found. For judge: a cause was found
+  1   A problem with the config file, the recording or a service
   2   A wrong command line
+  3   judge found no cause
 
 The config file is explained at
 https://github.com/Diafyx/unblame/blob/main/crates/cli/CONFIG.md";
@@ -61,6 +68,7 @@ enum Action {
     Version,
     Check(PathBuf),
     Record(record::Args),
+    Judge(judge::Judging),
     Guard,
 }
 
@@ -84,6 +92,7 @@ fn main() -> ExitCode {
         }
         Action::Check(path) => check::run(&path),
         Action::Record(args) => record::run(&args),
+        Action::Judge(judging) => return judge::main(&judging),
         Action::Guard => {
             guard::run();
             Ok(())
@@ -134,6 +143,7 @@ fn parse_args(args: &[OsString]) -> Result<Action, String> {
                 config.unwrap_or_else(|| PathBuf::from(config::DEFAULT_FILE)),
             ))
         }
+        Some("judge") => Ok(judge::parse(rest)?.map_or(Action::Help, Action::Judge)),
         _ => Err(format!("unknown command `{}`", command.to_string_lossy())),
     }
 }
@@ -174,6 +184,9 @@ mod tests {
             parse(&[record::WORKER, "7", "a.unblame"]),
             Ok(Action::Record(record::Args { group: Some(7), .. }))
         ));
+        assert_eq!(parse(&["judge", "-h"]), Ok(Action::Help));
+        assert!(matches!(parse(&["judge", "a"]), Ok(Action::Judge(_))));
+        assert!(parse(&["judge"]).is_err());
     }
 
     #[test]
@@ -196,12 +209,13 @@ mod tests {
     fn the_help_names_every_command_and_exit_code() {
         assert!(HELP.contains("unblame check"));
         assert!(HELP.contains("unblame record"));
+        assert!(HELP.contains("unblame judge"));
         assert!(!HELP.contains(guard::COMMAND), "the guard is internal");
         assert!(
             !HELP.contains(record::WORKER),
             "the recording process is internal"
         );
-        for code in ["0 ", "1 ", "2 "] {
+        for code in ["0 ", "1 ", "2 ", "3 "] {
             assert!(HELP.contains(&format!("  {code}")), "{code}");
         }
     }

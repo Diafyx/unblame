@@ -162,8 +162,8 @@ fn help_version_and_a_wrong_command_line() {
         .assert(0, &["unblame check [--config <file>]", "Exit codes"], &[]);
     test.run(&[])
         .assert(2, &[], &["no command given", "unblame --help"]);
-    test.run(&["judge"])
-        .assert(2, &[], &["unknown command `judge`"]);
+    test.run(&["blame"])
+        .assert(2, &[], &["unknown command `blame`"]);
     test.run(&["check", "-c"])
         .assert(2, &[], &["--config needs a file name"]);
     test.run(&["check"]).assert(

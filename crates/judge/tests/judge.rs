@@ -43,7 +43,7 @@ fn service(statuses: &'static [u16]) -> io::Result<SocketAddr> {
             // Without a reply, the connection just closes.
             if statuses[number] != NO_REPLY {
                 let response = Response::new(statuses[number], "now");
-                unblame_http::write_response(&mut stream, &response).unwrap();
+                unblame_http::write_response(&mut stream, &response, "GET").unwrap();
             }
         }
     });

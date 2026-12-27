@@ -67,7 +67,9 @@ Or, for no reply:
 
 Exchanges are written when they end, so an inner call comes before the call that made it. Sort by `Start` to get the order in which the requests arrived.
 
-The `content-length` and `connection` headers are not recorded. They belong to one network connection, and the HTTP library writes them itself.
+The `content-length`, `connection`, `transfer-encoding` and `trailer` headers are not recorded. They belong to one network connection, and the HTTP library writes its own. A chunked body is recorded in one piece, without its trailers.
+
+There is one exception. A response that never has a body, such as the reply to a `HEAD` request, keeps its `content-length`, because it says how large the body would be.
 
 ### End
 

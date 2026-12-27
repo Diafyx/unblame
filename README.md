@@ -44,6 +44,13 @@ cargo run -p unblame-demo -- replay shop.unblame payment=v1
 
 A recording holds everything the services send each other, and nothing is hidden yet. Do not record real traffic.
 
+The `unblame` command for your own services is on its way. Today it reads a [config file](crates/cli/CONFIG.md) that lists your services, and `unblame check` shows that each one starts and stops:
+
+```sh
+cargo build -p unblame -p unblame-demo
+PATH="$PWD/target/debug:$PATH" unblame check --config crates/cli/demo.conf
+```
+
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) to build, test and send a change. Report security issues privately, as [SECURITY.md](SECURITY.md) explains.

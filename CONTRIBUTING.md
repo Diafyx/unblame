@@ -177,7 +177,7 @@ All labels are defined in `.github/labels.yml` and synced to GitHub when that fi
 | Status | `status/*` | Triage, blocked, or needs a maintainer decision. |
 | Other | `ci:full`, `flaky`, `breaking-change`, `good first issue`, ... | See the label descriptions on GitHub. |
 
-The areas are: `core`, `http`, `record`, `replay`, `judge`, `demo`, `ci`, `docs` and `release`.
+The areas are: `core`, `http`, `record`, `replay`, `judge`, `cli`, `demo`, `ci`, `docs` and `release`.
 
 ## Milestones
 

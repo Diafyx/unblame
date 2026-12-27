@@ -152,7 +152,7 @@ impl<'a> Copy<'a> {
     /// If one fails, the ones already running are stopped again.
     pub fn start(
         config: &Config,
-        pick: Pick,
+        pick: impl Fn(&Service) -> &config::Command,
         guard: &'a Guard,
         on_ready: &mut dyn FnMut(&str, SocketAddr, Duration),
     ) -> Result<Self, StartError> {
@@ -165,7 +165,7 @@ impl<'a> Copy<'a> {
     /// services started after it get that address in their commands.
     pub fn start_behind(
         config: &Config,
-        pick: Pick,
+        pick: impl Fn(&Service) -> &config::Command,
         guard: &'a Guard,
         on_ready: &mut dyn FnMut(&str, SocketAddr, Duration),
         front: &mut dyn FnMut(&str, SocketAddr) -> io::Result<SocketAddr>,
@@ -185,7 +185,7 @@ impl<'a> Copy<'a> {
         for service in &config.services {
             let started = Instant::now();
             let result = copy
-                .start_one(config, service, pick, &addresses, &mut ports)
+                .start_one(config, service, &pick, &addresses, &mut ports)
                 .and_then(|address| {
                     on_ready(&service.name, address, started.elapsed());
                     front(&service.name, address).map_err(Problem::Recorder)
@@ -217,7 +217,7 @@ impl<'a> Copy<'a> {
         &mut self,
         config: &Config,
         service: &Service,
-        pick: Pick,
+        pick: &dyn Fn(&Service) -> &config::Command,
         addresses: &BTreeMap<String, SocketAddr>,
         ports: &mut BTreeSet<u16>,
     ) -> Result<SocketAddr, Problem> {

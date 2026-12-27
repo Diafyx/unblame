@@ -321,21 +321,111 @@ fn nothing_starts_without_a_failure_and_a_change_to_test() {
 }
 
 #[test]
-fn a_copy_that_does_not_start_is_an_error() {
+fn a_copy_with_nothing_undone_that_does_not_start_is_an_error() {
+    let mut starts = 0;
     let error = judge(
         &recording(&[502]),
         "shop",
         &CHANGES,
         DEFAULT_TIMES,
-        |change| {
-            if change == Some(&"stock") {
-                return Err(io::Error::other("stock v1 did not start"));
-            }
-            Ok((service(&[502])?, ()))
+        |_| -> io::Result<(SocketAddr, ())> {
+            starts += 1;
+            Err(io::Error::other("shop v2 did not start"))
         },
     )
     .unwrap_err();
-    assert_eq!(error.to_string(), "stock v1 did not start");
+    assert_eq!(error.to_string(), "shop v2 did not start");
+    assert_eq!(starts, 1, "nothing else is tried");
+}
+
+#[test]
+fn a_change_whose_copy_does_not_start_cannot_be_told_and_the_rest_are_tested() {
+    // Stock's copy never starts. Payment's copy starts once, then fails.
+    let starts = RefCell::new(Vec::new());
+    let report = judge(
+        &recording(&[200, 502]),
+        "shop",
+        &CHANGES,
+        DEFAULT_TIMES,
+        |change| {
+            starts.borrow_mut().push(change.copied());
+            let payment_starts = starts
+                .borrow()
+                .iter()
+                .filter(|start| **start == Some("payment"))
+                .count();
+            match change {
+                Some(&"stock") => Err(io::Error::other(
+                    "stock did not start (exit status: 3).\nThe last lines it printed:\n  | no",
+                )),
+                Some(&"payment") if payment_starts > 1 => {
+                    Err(io::Error::other("payment did not start"))
+                }
+                Some(&"payment") => Ok((service(&[200, 200])?, ())),
+                _ => Ok((service(&[200, 502])?, ())),
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        results(&report),
+        [(RuledOut, 0, 0), (CannotTell, 0, 0), (CannotTell, 1, 0)]
+    );
+    let stock = &report.results[1];
+    assert_eq!(stock.replays, 0);
+    assert!(!stock.unstable);
+    assert_eq!(
+        stock.not_started.as_deref(),
+        Some("stock did not start (exit status: 3).\nThe last lines it printed:\n  | no")
+    );
+    assert_eq!(report.results[2].replays, 1);
+    assert_eq!(
+        report.results[2].not_started.as_deref(),
+        Some("payment did not start")
+    );
+    assert_eq!(report.results[0].not_started, None);
+    assert_eq!(report.causes(), [] as [&str; 0]);
+    assert!(!report.unstable());
+    // Shop is still tested all three times, after stock failed.
+    let shop = starts
+        .borrow()
+        .iter()
+        .filter(|start| **start == Some("shop"))
+        .count();
+    assert_eq!(shop, DEFAULT_TIMES);
+    assert_eq!(
+        report.to_string(),
+        "\
+1 of 2 recorded requests failed.
+With nothing undone, the same requests fail again (3 replays).
+  shop: ruled out, undoing it fixes 0 of 1 failed requests (3 replays)
+  stock: cannot tell, because a copy with it undone did not start: stock did not start (exit status: 3).
+  payment: cannot tell, because a copy with it undone did not start: payment did not start
+No change that could be tested fixes every failed request. \
+The cause may be a change that could not be tested."
+    );
+}
+
+#[test]
+fn a_cause_is_still_named_when_another_change_cannot_be_tested() {
+    let report = judge(
+        &recording(&[502]),
+        "shop",
+        &CHANGES,
+        DEFAULT_TIMES,
+        |change| match change {
+            Some(&"stock") => Err(io::Error::other("stock did not start")),
+            Some(&"payment") => Ok((service(&[200])?, ())),
+            _ => Ok((service(&[502])?, ())),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        results(&report),
+        [(RuledOut, 0, 0), (CannotTell, 0, 0), (Confirmed, 1, 0)]
+    );
+    assert_eq!(report.causes(), ["payment"]);
+    assert!(report.to_string().ends_with("The cause is payment."));
 }
 
 /// A copy of the services, as the tests below see it.

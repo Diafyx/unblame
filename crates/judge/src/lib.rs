@@ -16,6 +16,7 @@
 //!
 //! | With the change undone | Verdict |
 //! |---|---|
+//! | The copy does not start | [`Verdict::CannotTell`], and the other changes are still tested |
 //! | The replays do not agree | [`Verdict::CannotTell`], and the failure is unstable |
 //! | At least one failed request works | [`Verdict::Confirmed`] |
 //! | Every failed request fails as before, and nothing else goes wrong | [`Verdict::RuledOut`] |
@@ -129,6 +130,9 @@ pub struct Tested {
     /// Whether the replays with the change undone did not agree. The verdict
     /// is then [`Verdict::CannotTell`].
     pub unstable: bool,
+    /// Why a copy with the change undone did not start, if it did not. The
+    /// verdict is then [`Verdict::CannotTell`].
+    pub not_started: Option<String>,
 }
 
 /// The result of [`judge`]. Its text form is made for people to read.
@@ -215,8 +219,14 @@ impl fmt::Display for Report {
                 new_problems,
                 replays,
                 unstable,
+                not_started,
             } = tested;
             write!(f, "  {change}: {verdict}, ")?;
+            if let Some(why) = not_started {
+                let why = why.lines().next().unwrap_or_default();
+                writeln!(f, "because a copy with it undone did not start: {why}")?;
+                continue;
+            }
             if *unstable {
                 f.write_str("the replays do not agree, so the failure is unstable")?;
             } else {
@@ -234,6 +244,10 @@ impl fmt::Display for Report {
             [] if self.unstable() => {
                 f.write_str("No cause is named, because the failure is unstable.")
             }
+            [] if results.iter().any(|tested| tested.not_started.is_some()) => f.write_str(
+                "No change that could be tested fixes every failed request. \
+                 The cause may be a change that could not be tested.",
+            ),
             [] => f.write_str(
                 "No single change fixes every failed request. \
                  Several changes may cause the failure together, or the cause is not listed.",
@@ -273,12 +287,16 @@ impl fmt::Display for Replays {
 /// replays. If two replays of a change do not agree, that change is not
 /// replayed again.
 ///
+/// If `start` fails with a change undone, that change is
+/// [`Verdict::CannotTell`], [`Tested::not_started`] keeps the error, and the
+/// other changes are still tested.
+///
 /// # Errors
 ///
 /// Returns an error of kind [`io::ErrorKind::InvalidInput`], and starts
 /// nothing, if `times` is 0, if there are no changes, or if the recording has
-/// no failed request to `service`. Also returns the first error from `start` or
-/// from [`unblame_replay::replay`].
+/// no failed request to `service`. Also returns the first error from `start`
+/// with nothing undone, or from [`unblame_replay::replay`].
 pub fn judge<C: fmt::Display, Running>(
     recording: &[Exchange],
     service: &str,
@@ -306,14 +324,14 @@ pub fn judge<C: fmt::Display, Running>(
         return Err(invalid("there are no changes to test".to_owned()));
     }
 
-    let mut replay = |undone| {
-        let (address, _running) = start(undone)?;
+    // The copy keeps running until the replay is done.
+    let replay = |(address, _running): (SocketAddr, Running)| {
         unblame_replay::replay(recording, service, address)
     };
     let mut baseline = 0;
     let mut mismatches = 0;
     while baseline < times && mismatches == 0 {
-        let answers = replay(None)?;
+        let answers = replay(start(None)?)?;
         baseline += 1;
         mismatches = answers.iter().filter(|answer| !same_status(answer)).count();
     }
@@ -321,13 +339,18 @@ pub fn judge<C: fmt::Display, Running>(
     let mut results = Vec::new();
     for change in changes {
         let mut runs = Vec::new();
-        if mismatches == 0 {
-            runs.push(outcomes(&replay(Some(change))?));
-            while runs.len() < times && runs.iter().all(|run| *run == runs[0]) {
-                runs.push(outcomes(&replay(Some(change))?));
+        let mut not_started = None;
+        // Stops early when the replays so far do not agree.
+        while mismatches == 0 && runs.len() < times && runs.iter().all(|run| *run == runs[0]) {
+            match start(Some(change)) {
+                Ok(copy) => runs.push(outcomes(&replay(copy)?)),
+                Err(error) => {
+                    not_started = Some(error.to_string());
+                    break;
+                }
             }
         }
-        results.push(weigh(change.to_string(), &runs));
+        results.push(weigh(change.to_string(), &runs, not_started));
     }
     Ok(Report {
         requests: replies.len(),
@@ -358,8 +381,9 @@ fn outcomes(answers: &[Answer]) -> Vec<Outcome> {
 }
 
 /// Decides what the replays of one change say. `runs` has the outcomes of each
-/// replay, and is empty if the change was not tested.
-fn weigh(change: String, runs: &[Vec<Outcome>]) -> Tested {
+/// replay, and is empty if the change was not tested. `not_started` is why a
+/// copy with the change undone did not start.
+fn weigh(change: String, runs: &[Vec<Outcome>], not_started: Option<String>) -> Tested {
     let requests = runs.first().map_or(0, Vec::len);
     let fixed = (0..requests)
         .filter(|&request| runs.iter().all(|run| run[request].fixed))
@@ -368,7 +392,8 @@ fn weigh(change: String, runs: &[Vec<Outcome>]) -> Tested {
         .filter(|&request| runs.iter().any(|run| run[request].new_problem))
         .count();
     let unstable = runs.iter().any(|run| *run != runs[0]);
-    let verdict = match (runs.is_empty() || unstable, fixed, new_problems) {
+    let untested = runs.is_empty() || not_started.is_some();
+    let verdict = match (untested || unstable, fixed, new_problems) {
         (true, ..) | (false, 0, 1..) => Verdict::CannotTell,
         (false, 0, 0) => Verdict::RuledOut,
         (false, ..) => Verdict::Confirmed,
@@ -380,6 +405,7 @@ fn weigh(change: String, runs: &[Vec<Outcome>]) -> Tested {
         new_problems,
         replays: runs.len(),
         unstable,
+        not_started,
     }
 }
 

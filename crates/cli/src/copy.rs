@@ -77,6 +77,8 @@ pub enum Problem {
     NotReady(Option<SocketAddr>, Duration),
     /// The first line of output was not an address on this machine.
     NotAnAddress(String),
+    /// The recorder in front of the service could not start.
+    Recorder(io::Error),
 }
 
 impl fmt::Display for StartError {
@@ -111,6 +113,10 @@ impl fmt::Display for StartError {
             Problem::NotAnAddress(line) => write!(
                 f,
                 "`{name}` printed `{line}` as its first line, which is not an address on this machine like 127.0.0.1:4000. With `address = printed`, the first line must be the address."
+            ),
+            Problem::Recorder(error) => write!(
+                f,
+                "could not start the recorder in front of `{name}`: {error}"
             ),
         }?;
         f.write_str(&show_output(&self.output))
@@ -150,6 +156,20 @@ impl<'a> Copy<'a> {
         guard: &'a Guard,
         on_ready: &mut dyn FnMut(&str, SocketAddr, Duration),
     ) -> Result<Self, StartError> {
+        Self::start_behind(config, pick, guard, on_ready, &mut |_, address| Ok(address))
+    }
+
+    /// Like [`Copy::start`], but puts something in front of every service
+    /// once it is ready, such as a recorder. `front` gets the name and the
+    /// address of the service, and returns the address to use instead. The
+    /// services started after it get that address in their commands.
+    pub fn start_behind(
+        config: &Config,
+        pick: Pick,
+        guard: &'a Guard,
+        on_ready: &mut dyn FnMut(&str, SocketAddr, Duration),
+        front: &mut dyn FnMut(&str, SocketAddr) -> io::Result<SocketAddr>,
+    ) -> Result<Self, StartError> {
         let folder = Folder::new(guard).map_err(|error| StartError {
             service: config.services[0].name.clone(),
             problem: Problem::Folder(error),
@@ -164,9 +184,14 @@ impl<'a> Copy<'a> {
         let mut ports = BTreeSet::new();
         for service in &config.services {
             let started = Instant::now();
-            match copy.start_one(config, service, pick, &addresses, &mut ports) {
-                Ok(address) => {
+            let result = copy
+                .start_one(config, service, pick, &addresses, &mut ports)
+                .and_then(|address| {
                     on_ready(&service.name, address, started.elapsed());
+                    front(&service.name, address).map_err(Problem::Recorder)
+                });
+            match result {
+                Ok(address) => {
                     addresses.insert(service.name.clone(), address);
                 }
                 Err(problem) => {

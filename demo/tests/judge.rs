@@ -11,10 +11,10 @@ use unblame_record::Recorder;
 const REPORT: &str = "\
 Undoing one update at a time
 2 of 6 recorded requests failed.
-With nothing undone, the same requests fail again.
-  shop v2: ruled out, undoing it fixes 0 of 2 failed requests
-  stock v2: ruled out, undoing it fixes 0 of 2 failed requests
-  payment v2: confirmed by replay, undoing it fixes 2 of 2 failed requests
+With nothing undone, the same requests fail again (3 replays).
+  shop v2: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+  stock v2: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+  payment v2: confirmed by replay, undoing it fixes 2 of 2 failed requests (3 replays)
 The cause is payment v2.
 ";
 
@@ -97,7 +97,7 @@ With nothing undone, 1 of 1 requests do not get the recorded status.
   shop v2: cannot tell
   stock v2: cannot tell
   payment v2: cannot tell
-A change can be tested only if the first replay matches the recording.
+A change can be tested only if every replay with nothing undone matches the recording.
 ";
     assert_eq!(text(&["judge", path.to_str().unwrap()]), expected);
 }

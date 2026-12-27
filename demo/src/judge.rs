@@ -17,11 +17,12 @@ impl fmt::Display for Update {
 }
 
 /// Replays the orders in a recording with one update undone at a time, and
-/// prints the report.
+/// prints the report. Every replay runs the default number of times.
 pub fn run(recording: &Path) -> Result<(), Box<dyn Error>> {
     let exchanges = unblame_record::load(recording)?;
     let updates = ["shop", "stock", "payment"].map(Update);
-    let report = unblame_judge::judge(&exchanges, "shop", &updates, |undone| {
+    let times = unblame_judge::DEFAULT_TIMES;
+    let report = unblame_judge::judge(&exchanges, "shop", &updates, times, |undone| {
         let mut versions = Versions::all(Version::V2);
         if let Some(Update(service)) = undone {
             versions

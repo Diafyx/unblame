@@ -58,7 +58,7 @@ Version 0.1 finds the cause of a failure in your own HTTP services on one Linux 
 
 - It needs Linux, and a system that lets normal users make user namespaces.
 - It reads plain HTTP only, not HTTPS, and only between the services in the config file.
-- A service that sends nothing for 5 seconds counts as failed.
+- A service that sends nothing for 5 seconds counts as failed, unless `timeout` in the config file gives it longer. Streams, such as server-sent events, are not supported.
 - It undoes one change at a time, so it cannot name two changes that break things only together.
 - A recording holds everything the services send, and nothing is hidden yet. Record test traffic, not real customers.
 

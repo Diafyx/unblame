@@ -80,6 +80,7 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 use unblame_record::Exchange;
 use unblame_replay::{Answer, Reply, failed};
 
@@ -151,6 +152,9 @@ pub struct Report {
     pub mismatches: usize,
     /// One result for each change, in the order the changes were given.
     pub results: Vec<Tested>,
+    /// Whether a request in any replay got no reply because a service took
+    /// too long. More time may then change the result.
+    pub timed_out: bool,
 }
 
 impl Report {
@@ -182,6 +186,7 @@ impl fmt::Display for Report {
             baseline,
             mismatches,
             results,
+            timed_out: _,
         } = self;
         writeln!(f, "{failures} of {requests} recorded requests failed.")?;
 
@@ -302,6 +307,30 @@ pub fn judge<C: fmt::Display, Running>(
     service: &str,
     changes: &[C],
     times: usize,
+    start: impl FnMut(Option<&C>) -> io::Result<(SocketAddr, Running)>,
+) -> io::Result<Report> {
+    judge_with_timeout(
+        recording,
+        service,
+        changes,
+        times,
+        unblame_http::TIMEOUT,
+        start,
+    )
+}
+
+/// Like [`judge`], but each read or write in the replays may wait for
+/// `timeout` instead of [`unblame_http::TIMEOUT`].
+///
+/// # Errors
+///
+/// The same as for [`judge`].
+pub fn judge_with_timeout<C: fmt::Display, Running>(
+    recording: &[Exchange],
+    service: &str,
+    changes: &[C],
+    times: usize,
+    timeout: Duration,
     mut start: impl FnMut(Option<&C>) -> io::Result<(SocketAddr, Running)>,
 ) -> io::Result<Report> {
     let replies: Vec<_> = recording
@@ -324,9 +353,14 @@ pub fn judge<C: fmt::Display, Running>(
         return Err(invalid("there are no changes to test".to_owned()));
     }
 
+    let mut timed_out = false;
     // The copy keeps running until the replay is done.
-    let replay = |(address, _running): (SocketAddr, Running)| {
-        unblame_replay::replay(recording, service, address)
+    let mut replay = |(address, _running): (SocketAddr, Running)| {
+        let answers = unblame_replay::replay_with_timeout(recording, service, address, timeout)?;
+        timed_out |= answers
+            .iter()
+            .any(|answer| unblame_record::timed_out(&answer.replayed));
+        Ok::<_, io::Error>(answers)
     };
     let mut baseline = 0;
     let mut mismatches = 0;
@@ -358,6 +392,7 @@ pub fn judge<C: fmt::Display, Running>(
         baseline,
         mismatches,
         results,
+        timed_out,
     })
 }
 

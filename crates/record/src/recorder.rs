@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 use unblame_http::{Request, Response};
 
 /// Records the traffic of one or more services to one file.
@@ -17,6 +18,8 @@ use unblame_http::{Request, Response};
 /// more is recorded, and [`Recorder::finish`] returns the error.
 pub struct Recorder {
     log: Arc<Log>,
+    /// How long one read or write may wait, on both sides of the recorder.
+    timeout: Duration,
 }
 
 impl Recorder {
@@ -37,8 +40,18 @@ impl Recorder {
         Ok(Self::new(file))
     }
 
+    /// Sets how long one read or one write may wait, both for a caller and for
+    /// the service, in the services watched from now on. The default is
+    /// [`unblame_http::TIMEOUT`].
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     fn new(file: File) -> Self {
         Self {
+            timeout: unblame_http::TIMEOUT,
             log: Arc::new(Log {
                 clock: AtomicU64::new(0),
                 output: Mutex::new(Output {
@@ -54,7 +67,8 @@ impl Recorder {
     /// it instead of `address`, and every request is passed on to `address`.
     ///
     /// A caller gets the service's own reply. If the service gives none, the
-    /// caller gets `502 Bad Gateway`, and the reason is recorded.
+    /// caller gets `502 Bad Gateway` with the reason in the body, and the
+    /// reason is recorded. [`crate::reason`] makes it.
     ///
     /// The new address works until the program ends, even after
     /// [`Recorder::finish`].
@@ -67,12 +81,13 @@ impl Recorder {
         let new_address = listener.local_addr()?;
         let log = Arc::clone(&self.log);
         let service = service.to_owned();
+        let timeout = self.timeout;
         thread::Builder::new()
             .name(format!("record-{service}"))
             .spawn(move || {
                 let handler_log = Arc::clone(&log);
-                let result = unblame_http::serve(&listener, move |request| {
-                    handler_log.pass_on(&service, address, request)
+                let result = unblame_http::serve_with_timeout(&listener, timeout, move |request| {
+                    handler_log.pass_on(&service, address, request, timeout)
                 });
                 if let Err(error) = result {
                     log.output().fail(error);
@@ -123,9 +138,16 @@ impl Log {
     /// Sends a request to the service, records the exchange and returns the
     /// reply. Writing comes before returning, so once a caller has its reply,
     /// the exchange is in the file.
-    fn pass_on(&self, service: &str, address: SocketAddr, request: Request) -> Response {
+    fn pass_on(
+        &self,
+        service: &str,
+        address: SocketAddr,
+        request: Request,
+        timeout: Duration,
+    ) -> Response {
         let start = self.tick();
-        let reply = unblame_http::send(address, &request).map_err(|error| error.to_string());
+        let reply = unblame_http::send_with_timeout(address, &request, timeout)
+            .map_err(|error| crate::reason(&error));
         let exchange = Exchange {
             service: service.to_owned(),
             start,
@@ -135,9 +157,9 @@ impl Log {
         };
         let record = format::exchange_record(&exchange);
         self.output().write(record);
-        exchange
-            .reply
-            .unwrap_or_else(|_| Response::new(502, "the service did not answer"))
+        exchange.reply.unwrap_or_else(|reason| {
+            Response::new(502, format!("the service did not answer: {reason}"))
+        })
     }
 
     fn tick(&self) -> u64 {

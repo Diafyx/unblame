@@ -55,7 +55,8 @@ Commands:
   check   Start every service in the config file once, wait until each one
           accepts connections, and stop them again
   record  Start the new version of every service, with a recorder in front
-          of each one, and save their traffic in <recording>, a new file.
+          of each HTTP service, and save their traffic in <recording>,
+          a new file.
           Records until you press Enter or Ctrl-C. With a command, runs it
           and stops when it ends. The command finds the address to send to
           in UNBLAME_ENTRY. The recording holds everything the services

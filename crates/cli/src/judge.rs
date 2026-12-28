@@ -118,11 +118,12 @@ fn run(judging: &Judging) -> Result<bool, String> {
     })?;
 
     let mut copies = 0;
-    let report = unblame_judge::judge(
+    let report = unblame_judge::judge_with_timeout(
         &recording,
         &config.entry,
         &changes,
         judging.replays,
+        config.timeout,
         |undone: Option<&&str>| {
             copies += 1;
             let what = undone.map_or_else(
@@ -144,6 +145,12 @@ fn run(judging: &Judging) -> Result<bool, String> {
     .map_err(|error| error.to_string())?;
     say("Undoing the change to one service at a time");
     say(&report);
+    if report.timed_out {
+        say(crate::record::too_slow(
+            "In the replays, some requests",
+            config.timeout,
+        ));
+    }
     Ok(!report.causes().is_empty())
 }
 

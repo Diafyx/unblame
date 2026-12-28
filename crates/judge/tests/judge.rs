@@ -6,9 +6,10 @@ use std::io::{self, BufReader, ErrorKind};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use unblame_http::{Request, Response};
 use unblame_judge::Verdict::{CannotTell, Confirmed, RuledOut};
-use unblame_judge::{DEFAULT_TIMES, Report, Verdict, judge};
+use unblame_judge::{DEFAULT_TIMES, Report, Verdict, judge, judge_with_timeout};
 use unblame_record::Exchange;
 
 const CHANGES: [&str; 3] = ["shop", "stock", "payment"];
@@ -642,4 +643,37 @@ The cause is payment."
             )
         );
     }
+}
+
+/// Starts a service that answers `/0` with 200 after 1.5 seconds, and every
+/// other request with 502 at once.
+fn slow(_: Option<&&str>) -> io::Result<(SocketAddr, ())> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    thread::spawn(move || {
+        unblame_http::serve(&listener, |request| {
+            if request.path == "/0" {
+                thread::sleep(Duration::from_millis(1500));
+                Response::new(200, "late")
+            } else {
+                Response::new(502, "now")
+            }
+        })
+    });
+    Ok((address, ()))
+}
+
+#[test]
+fn a_slow_reply_needs_a_longer_timeout() {
+    let recording = recording(&[200, 502]);
+    let short = Duration::from_secs(1);
+    let report = judge_with_timeout(&recording, "shop", &CHANGES, 1, short, slow).unwrap();
+    assert!(report.timed_out);
+    assert_eq!(report.mismatches, 1);
+
+    let long = Duration::from_secs(3);
+    let report = judge_with_timeout(&recording, "shop", &CHANGES, 1, long, slow).unwrap();
+    assert!(!report.timed_out);
+    assert_eq!(report.mismatches, 0);
+    assert_eq!(report.baseline, 1);
 }

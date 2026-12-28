@@ -10,11 +10,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+unblame-http = { path = "../http" }
 unblame-record = { path = "../record" }
 unblame-replay = { path = "../replay" }
-
-[dev-dependencies]
-unblame-http = { path = "../http" }
 
 [lints]
 workspace = true

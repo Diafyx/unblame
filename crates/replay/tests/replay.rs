@@ -252,3 +252,35 @@ fn only_a_server_error_or_no_reply_is_a_failure() {
     }
     assert!(failed(&Err("connection refused".to_owned())));
 }
+
+#[test]
+fn a_replay_waits_as_long_as_it_is_told() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        unblame_http::serve(&listener, |_| {
+            thread::sleep(Duration::from_millis(1500));
+            Response::new(200, "report")
+        })
+    });
+    let report = Request::new("GET", "/report");
+    let recording = [exchange(
+        "shop",
+        0,
+        report,
+        Ok(Response::new(200, "report")),
+    )];
+
+    let answers =
+        unblame_replay::replay_with_timeout(&recording, "shop", address, Duration::from_secs(3))
+            .unwrap();
+    assert_eq!(answers[0].replayed, Ok(Response::new(200, "report")));
+
+    let answers =
+        unblame_replay::replay_with_timeout(&recording, "shop", address, Duration::from_secs(1))
+            .unwrap();
+    assert!(unblame_record::timed_out(&answers[0].replayed));
+    assert!(failed(&answers[0].replayed));
+    let reason = answers[0].replayed.clone().unwrap_err();
+    assert!(reason.contains("`timeout`"), "{reason}");
+}

@@ -52,6 +52,7 @@ mod recorder;
 pub use format::{LoadError, Problem, VERSION, load};
 pub use recorder::Recorder;
 
+use std::io;
 use unblame_http::{Request, Response};
 
 /// One request to a service, and what came back.
@@ -71,4 +72,26 @@ pub struct Exchange {
     pub request: Request,
     /// The reply, or why there was none, such as a refused connection.
     pub reply: Result<Response, String>,
+}
+
+/// How a reason that says the service took too long starts.
+const TIMED_OUT: &str = "timed out: ";
+
+/// The text kept for a reply that did not come, as in [`Exchange::reply`].
+/// When the service took too long, the text also names `timeout`, the setting
+/// that gives services more time.
+#[must_use]
+pub fn reason(error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::TimedOut {
+        format!("{TIMED_OUT}{error}. A slow service needs a higher `timeout`.")
+    } else {
+        error.to_string()
+    }
+}
+
+/// Whether a reply did not come because the service took too long. See
+/// [`reason`].
+#[must_use]
+pub fn timed_out(reply: &Result<Response, String>) -> bool {
+    matches!(reply, Err(reason) if reason.starts_with(TIMED_OUT))
 }

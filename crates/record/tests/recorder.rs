@@ -5,6 +5,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::thread;
+use std::time::{Duration, Instant};
 use unblame_http::{Request, Response, send, serve};
 use unblame_record::{Problem, Recorder, load};
 
@@ -178,9 +179,86 @@ fn a_service_that_does_not_answer_is_recorded() {
     let recorder = Recorder::create(&path).unwrap();
     let address = recorder.watch("gone", gone).unwrap();
     let reply = send(address, &Request::new("GET", "/")).unwrap();
-    assert_eq!(reply, Response::new(502, "the service did not answer"));
+    assert_eq!(reply.status, 502);
     recorder.finish().unwrap();
-    assert!(load(&path).unwrap()[0].reply.is_err());
+    let reason = load(&path).unwrap()[0].reply.clone().unwrap_err();
+    // The caller learns the reason too.
+    assert_eq!(
+        reply.body_text().unwrap(),
+        format!("the service did not answer: {reason}")
+    );
+    assert!(!unblame_record::timed_out(&Err(reason)));
+}
+
+/// A service that waits this long before it answers.
+fn slow(wait: Duration) -> SocketAddr {
+    start(move |_| {
+        thread::sleep(wait);
+        Response::new(200, "late but fine")
+    })
+}
+
+#[test]
+fn a_slow_service_works_with_a_longer_timeout() {
+    let path = path("slow.unblame");
+    let recorder = Recorder::create(&path)
+        .unwrap()
+        .with_timeout(Duration::from_secs(3));
+    let address = recorder
+        .watch("slow", slow(Duration::from_millis(1500)))
+        .unwrap();
+    let reply = send(address, &Request::new("GET", "/report")).unwrap();
+    assert_eq!(reply, Response::new(200, "late but fine"));
+    recorder.finish().unwrap();
+    assert_eq!(load(&path).unwrap()[0].reply, Ok(reply));
+}
+
+#[test]
+fn a_reply_that_takes_too_long_names_timeout() {
+    let path = path("too-slow.unblame");
+    let recorder = Recorder::create(&path)
+        .unwrap()
+        .with_timeout(Duration::from_secs(1));
+    let address = recorder
+        .watch("slow", slow(Duration::from_millis(2500)))
+        .unwrap();
+    let started = Instant::now();
+    let reply = send(address, &Request::new("GET", "/report")).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(reply.status, 502);
+    recorder.finish().unwrap();
+    let saved = load(&path).unwrap()[0].reply.clone();
+    assert!(unblame_record::timed_out(&saved));
+    assert_eq!(
+        saved,
+        Err("timed out: the server sent nothing for 1 second. A slow service needs a higher `timeout`.".to_owned())
+    );
+}
+
+#[test]
+fn a_stream_of_events_is_refused_with_a_reason() {
+    let path = path("stream.unblame");
+    let service = start(|_| {
+        Response::new(200, "data: 1\n\n").with_header("content-type", "text/event-stream")
+    });
+    let recorder = Recorder::create(&path).unwrap();
+    let address = recorder.watch("events", service).unwrap();
+    let reply = send(address, &Request::new("GET", "/events")).unwrap();
+    assert_eq!(reply.status, 502);
+    assert!(
+        reply
+            .body_text()
+            .unwrap()
+            .contains("streams are not supported"),
+        "{reply:?}"
+    );
+    recorder.finish().unwrap();
+    let reason = load(&path).unwrap()[0].reply.clone().unwrap_err();
+    assert!(reason.contains("streams are not supported"), "{reason}");
 }
 
 /// The largest body that must pass, as the issue asks. Not `MAX_BODY`, so

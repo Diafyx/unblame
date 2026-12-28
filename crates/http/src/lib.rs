@@ -18,6 +18,9 @@
 //! - A server that answers each connection on its own thread: [`serve`].
 //! - A client that sends one request and waits for the reply: [`send`].
 //!
+//! Both wait at most [`TIMEOUT`] for each read or write.
+//! [`serve_with_timeout`] and [`send_with_timeout`] take another time.
+//!
 //! Every connection carries one request and one response, and then closes.
 //! There is no TLS and no keep-alive.
 //!
@@ -71,7 +74,8 @@ pub const MAX_HEADERS: usize = 100;
 /// reply.
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 
-/// How long one read or one write on a connection may wait.
+/// How long one read or one write on a connection may wait, unless another
+/// time is given.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most connections that [`serve`] answers at the same time. A connection
@@ -208,10 +212,32 @@ pub fn serve<H>(listener: &TcpListener, handler: H) -> io::Result<()>
 where
     H: Fn(Request) -> Response + Send + Sync + 'static,
 {
-    serve_up_to(listener, handler, MAX_CONNECTIONS)
+    serve_with_timeout(listener, TIMEOUT, handler)
 }
 
-fn serve_up_to<H>(listener: &TcpListener, handler: H, limit: usize) -> io::Result<()>
+/// Like [`serve`], but each read or write on a connection may wait for
+/// `timeout` instead of [`TIMEOUT`].
+///
+/// # Errors
+///
+/// The same as for [`serve`].
+pub fn serve_with_timeout<H>(
+    listener: &TcpListener,
+    timeout: Duration,
+    handler: H,
+) -> io::Result<()>
+where
+    H: Fn(Request) -> Response + Send + Sync + 'static,
+{
+    serve_up_to(listener, handler, MAX_CONNECTIONS, timeout)
+}
+
+fn serve_up_to<H>(
+    listener: &TcpListener,
+    handler: H,
+    limit: usize,
+    timeout: Duration,
+) -> io::Result<()>
 where
     H: Fn(Request) -> Response + Send + Sync + 'static,
 {
@@ -229,7 +255,7 @@ where
         let slot = Slot::take(&open);
         if slot.count > limit {
             // An error only means this caller is gone.
-            let _ = refuse(stream);
+            let _ = refuse(stream, timeout);
             continue;
         }
         let handler = Arc::clone(&handler);
@@ -240,7 +266,7 @@ where
             .spawn(move || {
                 let _slot = slot;
                 // An error only means this caller is gone.
-                let _ = answer(stream, &*handler);
+                let _ = answer(stream, &*handler, timeout);
             });
     }
     Ok(())
@@ -280,15 +306,19 @@ fn caller_gave_up(error: &io::Error) -> bool {
     )
 }
 
-fn refuse(mut stream: TcpStream) -> io::Result<()> {
-    set_timeouts(&stream)?;
+fn refuse(mut stream: TcpStream, timeout: Duration) -> io::Result<()> {
+    set_timeouts(&stream, timeout)?;
     // The request is not read, so its method is not known.
     let response = Response::new(503, "too many connections");
     write_response(&mut stream, &response, "GET")
 }
 
-fn answer(mut stream: TcpStream, handler: &(dyn Fn(Request) -> Response + Sync)) -> io::Result<()> {
-    set_timeouts(&stream)?;
+fn answer(
+    mut stream: TcpStream,
+    handler: &(dyn Fn(Request) -> Response + Sync),
+    timeout: Duration,
+) -> io::Result<()> {
+    set_timeouts(&stream, timeout)?;
     let (method, response) = match read_request(&mut BufReader::new(&stream)) {
         Ok(request) => (
             request.method.clone(),
@@ -317,24 +347,64 @@ fn answer(mut stream: TcpStream, handler: &(dyn Fn(Request) -> Response + Sync))
 ///
 /// # Errors
 ///
-/// Returns an error if the connection fails or times out, if the request
-/// cannot be written (see [`write_request`]), or if the reply cannot be read
-/// (see [`read_response`]).
+/// Returns an error if the connection fails, if the request cannot be
+/// written (see [`write_request`]), or if the reply cannot be read (see
+/// [`read_response`]). If the server takes longer than [`TIMEOUT`] for one
+/// step, the error is of kind [`io::ErrorKind::TimedOut`], and says which
+/// step and how long it waited.
 pub fn send(address: SocketAddr, request: &Request) -> io::Result<Response> {
-    let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
-    set_timeouts(&stream)?;
-    if request.header("host").is_some() {
-        write_request(&mut stream, request)?;
-    } else {
-        let request = request.clone().with_header("host", &address.to_string());
-        write_request(&mut stream, &request)?;
-    }
-    read_response(&mut BufReader::new(&stream), &request.method)
+    send_with_timeout(address, request, TIMEOUT)
 }
 
-fn set_timeouts(stream: &TcpStream) -> io::Result<()> {
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))
+/// Like [`send`], but each step may wait for `timeout` instead of
+/// [`TIMEOUT`].
+///
+/// # Errors
+///
+/// The same as for [`send`].
+pub fn send_with_timeout(
+    address: SocketAddr,
+    request: &Request,
+    timeout: Duration,
+) -> io::Result<Response> {
+    let waited = |error, what| late(error, what, timeout);
+    let mut stream = TcpStream::connect_timeout(&address, timeout)
+        .map_err(|error| waited(error, "did not accept the connection within"))?;
+    set_timeouts(&stream, timeout)?;
+    let written = if request.header("host").is_some() {
+        write_request(&mut stream, request)
+    } else {
+        let request = request.clone().with_header("host", &address.to_string());
+        write_request(&mut stream, &request)
+    };
+    written.map_err(|error| waited(error, "took in no data for"))?;
+    read_response(&mut BufReader::new(&stream), &request.method)
+        .map_err(|error| waited(error, "sent nothing for"))
+}
+
+fn set_timeouts(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))
+}
+
+/// Turns the error of a read or write that waited too long into one of kind
+/// [`io::ErrorKind::TimedOut`] that says what the server did not do. Other
+/// errors stay as they are.
+fn late(error: io::Error, what: &str, timeout: Duration) -> io::Error {
+    // A read or write past its timeout fails with `WouldBlock` on Unix and
+    // with `TimedOut` on Windows.
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        return error;
+    }
+    let time = match timeout.as_secs() {
+        1 if timeout.subsec_nanos() == 0 => "1 second".to_owned(),
+        seconds if timeout.subsec_nanos() == 0 => format!("{seconds} seconds"),
+        _ => format!("{timeout:?}"),
+    };
+    io::Error::new(io::ErrorKind::TimedOut, format!("the server {what} {time}"))
 }
 
 /// Reads one request. A request that is not chunked and has no
@@ -382,9 +452,11 @@ pub fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
 /// # Errors
 ///
 /// Returns an error of kind [`io::ErrorKind::InvalidData`] if the response is
-/// malformed or over a limit, or if it switches to another protocol, such as
-/// `WebSocket`. Returns [`io::ErrorKind::UnexpectedEof`] if it ends too early,
-/// and any error from the reader.
+/// malformed or over a limit, if it switches to another protocol, such as
+/// `WebSocket`, or if its body is a stream of server-sent events, which has
+/// no end. The error comes before any of that body is read. Returns
+/// [`io::ErrorKind::UnexpectedEof`] if it ends too early, and any error from
+/// the reader.
 pub fn read_response(reader: &mut impl BufRead, method: &str) -> io::Result<Response> {
     for _ in 0..=MAX_INTERIM {
         let response = read_any_response(reader, method)?;
@@ -412,6 +484,11 @@ fn read_any_response(reader: &mut impl BufRead, method: &str) -> io::Result<Resp
     let mut headers = read_headers(reader)?;
     let framing = framing(&headers, version)?;
     let has_body = has_body(method, status);
+    if has_body && is_event_stream(&headers) {
+        return Err(bad(
+            "the reply is a stream of events (`text/event-stream`), and streams are not supported",
+        ));
+    }
     let body = match framing {
         _ if !has_body => Vec::new(),
         Framing::Length(length) => read_body(reader, length)?,
@@ -796,6 +873,15 @@ fn reason(status: u16) -> &'static str {
         504 => "Gateway Timeout",
         _ => "Unknown",
     }
+}
+
+/// Whether the body is a stream of server-sent events. Such a body has no end,
+/// so it could never be read in full.
+fn is_event_stream(headers: &[(String, String)]) -> bool {
+    find_header(headers, "content-type").is_some_and(|value| {
+        let kind = value.split(';').next().unwrap_or_default();
+        kind.trim().eq_ignore_ascii_case("text/event-stream")
+    })
 }
 
 fn too_large() -> io::Error {
@@ -1261,7 +1347,7 @@ mod tests {
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        thread::spawn(move || serve_up_to(&listener, handler, limit));
+        thread::spawn(move || serve_up_to(&listener, handler, limit, TIMEOUT));
         address
     }
 
@@ -1358,5 +1444,124 @@ mod tests {
             ok
         });
         assert!(answered, "the slot was never given back");
+    }
+
+    #[test]
+    fn a_stream_of_events_is_refused_before_its_body() {
+        let stream =
+            "HTTP/1.1 200 OK\r\ncontent-type: Text/Event-Stream; charset=utf-8\r\n\r\ndata: 1\n\n";
+        let error = parse_response(stream.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("streams are not supported"),
+            "{error}"
+        );
+        // Other kinds of body are read as before.
+        let page = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n<p>";
+        assert_eq!(parse_response(page.as_bytes()).unwrap().body, b"<p>");
+
+        // A server that starts a stream and never ends it: the error comes at
+        // once, not after the timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            thread::sleep(Duration::from_secs(30));
+        });
+        let started = std::time::Instant::now();
+        let request = Request::new("GET", "/events");
+        let error = send_with_timeout(address, &request, Duration::from_secs(20)).unwrap_err();
+        assert!(
+            error.to_string().contains("streams are not supported"),
+            "{error}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Starts a server that takes connections and never answers.
+    fn silent() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn the_client_says_how_long_it_waited() {
+        let address = silent();
+        let request = Request::new("GET", "/");
+        for (timeout, said) in [
+            (
+                Duration::from_millis(200),
+                "the server sent nothing for 200ms",
+            ),
+            (
+                Duration::from_secs(1),
+                "the server sent nothing for 1 second",
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            let error = send_with_timeout(address, &request, timeout).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(error.to_string(), said);
+            assert!(started.elapsed() >= timeout);
+            assert!(started.elapsed() < timeout + Duration::from_secs(3));
+        }
+    }
+
+    #[test]
+    fn the_client_waits_as_long_as_it_is_told() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            serve(&listener, |_| {
+                thread::sleep(Duration::from_millis(600));
+                Response::new(200, "late")
+            })
+        });
+        let request = Request::new("GET", "/");
+        let error = send_with_timeout(address, &request, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let reply = send_with_timeout(address, &request, Duration::from_secs(2)).unwrap();
+        assert_eq!(reply.body_text(), Some("late"));
+    }
+
+    #[test]
+    fn the_server_waits_as_long_as_it_is_told() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            serve_with_timeout(&listener, Duration::from_millis(200), |_| {
+                Response::new(200, "ok")
+            })
+        });
+        // A caller that sends nothing is dropped after the server's timeout.
+        let mut quiet = TcpStream::connect(address).unwrap();
+        quiet
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut rest = Vec::new();
+        quiet.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        // A caller that is in time gets its answer.
+        let reply = send(address, &Request::new("GET", "/")).unwrap();
+        assert_eq!(reply.body_text(), Some("ok"));
     }
 }

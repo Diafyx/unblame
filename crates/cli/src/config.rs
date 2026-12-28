@@ -30,6 +30,13 @@ const DEFAULT_WAIT: u64 = 30;
 /// The longest wait the file may ask for, in seconds.
 const MAX_WAIT: u64 = 3600;
 
+/// How long one read or write on a connection may wait, if the file does not
+/// say. It is the HTTP library's own default.
+const DEFAULT_TIMEOUT: u64 = 5;
+
+/// The longest timeout the file may ask for, in seconds.
+const MAX_TIMEOUT: u64 = 3600;
+
 /// Placeholders that are not the name of a service.
 const BUILT_IN: [&str; 3] = ["port", "dir", "here"];
 
@@ -40,6 +47,9 @@ pub struct Config {
     pub entry: String,
     /// How long a service may take to accept connections.
     pub wait: Duration,
+    /// How long one read or write on a connection may wait, when recording
+    /// and when replaying.
+    pub timeout: Duration,
     /// The services, in an order in which they can start: every service
     /// comes after the services whose addresses it needs.
     pub services: Vec<Service>,
@@ -195,7 +205,7 @@ struct Section<'a> {
     settings: BTreeMap<&'a str, Setting<'a>>,
 }
 
-const TOP_KEYS: [&str; 2] = ["entry", "wait"];
+const TOP_KEYS: [&str; 3] = ["entry", "wait", "timeout"];
 const SERVICE_KEYS: [&str; 5] = ["old", "new", "address", "files", "http"];
 
 /// Reads a config file. `here` is the folder that holds it, as an absolute
@@ -344,6 +354,22 @@ fn build(
                 )
             })?,
     };
+    let timeout = match top.get("timeout") {
+        None => DEFAULT_TIMEOUT,
+        Some(timeout) => timeout
+            .value
+            .parse()
+            .ok()
+            .filter(|seconds| (1..=MAX_TIMEOUT).contains(seconds))
+            .ok_or_else(|| {
+                Error::new(
+                    timeout.line,
+                    format!(
+                        "`timeout` is the number of seconds a service may send nothing before it counts as failed, a whole number from 1 to {MAX_TIMEOUT}, like `timeout = 30`."
+                    ),
+                )
+            })?,
+    };
     let services = sections
         .iter()
         .map(|section| service(section, &names, here))
@@ -364,6 +390,7 @@ fn build(
     Ok(Config {
         entry: entry.value.to_owned(),
         wait: Duration::from_secs(wait),
+        timeout: Duration::from_secs(timeout),
         services: start_order(services, sections)?,
         here: here.to_owned(),
     })
@@ -780,7 +807,7 @@ new = 'stock server' --listen 127.0.0.1:{port} --config {here}/stock.conf
         (
             "colour = red\n",
             1,
-            "Use one of these at the top of the file: entry, wait",
+            "Use one of these at the top of the file: entry, wait, timeout",
         ),
         (
             "entry = a\n[a]\nnew = a {port}\nolde = a\n",
@@ -806,6 +833,36 @@ new = 'stock server' --listen 127.0.0.1:{port} --config {here}/stock.conf
             "wait = soon\nentry = a\n[a]\nnew = a {port}\n",
             1,
             "like `wait = 30`",
+        ),
+        (
+            "entry = a\ntimeout = 0\n[a]\nnew = a {port}\n",
+            2,
+            "`timeout` is the number of seconds a service may send nothing",
+        ),
+        (
+            "entry = a\ntimeout = 3601\n[a]\nnew = a {port}\n",
+            2,
+            "a whole number from 1 to 3600, like `timeout = 30`",
+        ),
+        (
+            "entry = a\ntimeout = 2.5\n[a]\nnew = a {port}\n",
+            2,
+            "like `timeout = 30`",
+        ),
+        (
+            "entry = a\ntimeout = -1\n[a]\nnew = a {port}\n",
+            2,
+            "like `timeout = 30`",
+        ),
+        (
+            "entry = a\ntimeout =\n[a]\nnew = a {port}\n",
+            2,
+            "`timeout` has no value",
+        ),
+        (
+            "entry = a\n[a]\nnew = a {port}\ntimeout = 30\n",
+            4,
+            "belongs at the top",
         ),
         (
             "entry = a\n\n[a]\nold = a {port}\n",
@@ -887,6 +944,20 @@ new = 'stock server' --listen 127.0.0.1:{port} --config {here}/stock.conf
         let config = parse(text, &here()).unwrap();
         assert_eq!(config.services[0].name, "a");
         assert_eq!(config.wait, Duration::from_secs(DEFAULT_WAIT));
+    }
+
+    #[test]
+    fn the_timeout_is_5_seconds_unless_the_file_says_otherwise() {
+        let config = parse("entry = a\n[a]\nnew = a {port}\n", &here()).unwrap();
+        assert_eq!(config.timeout, Duration::from_secs(DEFAULT_TIMEOUT));
+        // So nothing changes without the setting: the HTTP library has the
+        // same default.
+        assert_eq!(config.timeout, unblame_http::TIMEOUT);
+        for seconds in [1, 30, 3600] {
+            let text = format!("timeout = {seconds}\nentry = a\n[a]\nnew = a {{port}}\n");
+            let config = parse(&text, &here()).unwrap();
+            assert_eq!(config.timeout, Duration::from_secs(seconds));
+        }
     }
 
     #[test]

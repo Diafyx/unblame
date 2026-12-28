@@ -31,6 +31,7 @@ The shop calls stock, so unblame starts stock first and puts its address where t
   | --- | --- |
   | `entry` | The service your customers call. Required. |
   | `wait` | How many seconds a service may take to accept connections, from 1 to 3600. The default is 30. |
+  | `timeout` | How many seconds a service may send nothing while it answers, before the request counts as failed, from 1 to 3600. The default is 5. Raise it for services with slow replies, such as reports. |
 
 - Each service has these settings:
 

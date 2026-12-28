@@ -187,7 +187,7 @@ The last line names the cause:
 
 The line in the report says why. What to do:
 
-- **The replays with nothing undone do not match the recording.** The copy does not start like your services did. Common reasons: the services keep data, and the copy starts without it (use the `files` setting); the answers depend on the time or on random numbers; the services need another machine, which a copy cannot reach; or a failure needs two requests at the same time. Fix that, then record again.
+- **The replays with nothing undone do not match the recording.** The copy does not start like your services did. Common reasons: the services keep data, and the copy starts without it (use the `files` setting); the answers depend on the time or on random numbers; the services need another machine, which a copy cannot reach; or a failure needs two requests at the same time. Fix that, then record again. If unblame says that a service sent nothing for too long, raise `timeout` in the config file and run `unblame judge` again.
 - **"the replays do not agree, so the failure is unstable".** The failure comes and goes. Judge again with more replays, such as `--replays 10`. If it stays unstable, unblame cannot find the cause of this failure yet.
 - **"because a copy with it undone did not start".** The `old` command of that service does not work. The report shows the first line of the error. `unblame check` shows the whole output. Fix the command and judge again.
 - **"but ... requests go wrong in a new way".** Undoing the change fixed nothing, and broke something else. The old version may not fit the data or the other services any more.
@@ -210,13 +210,13 @@ Commands:
   check   Start every service in the config file once, wait until each one
           accepts connections, and stop them again
   record  Start the new version of every service, with a recorder in front
-          of each HTTP service, and save their traffic in <recording>,
-          a new file.
-          Records until you press Enter or Ctrl-C. With a command, runs it
-          and stops when it ends. The command finds the address to send to
-          in UNBLAME_ENTRY. The recording holds everything the services
-          send, so keep it private. A service that sends nothing for 5
-          seconds counts as failed.
+          of each HTTP service, and save their traffic in <recording>, a
+          new file. Records until you press Enter or Ctrl-C. With a
+          command, runs it and stops when it ends. The command finds the
+          address to send to in UNBLAME_ENTRY. The recording holds
+          everything the services send, so keep it private. A service that
+          sends nothing for 5 seconds counts as failed. Set `timeout` in
+          the config file to give it longer.
   judge   Replay a recording with the change to one service undone at a
           time, and name the change that caused the failures
 
@@ -258,6 +258,7 @@ The settings at the top, before the first service, are about the whole system:
 | --- | --- |
 | `entry` | The service your customers call. Required. |
 | `wait` | How many seconds a service may take to accept connections, from 1 to 3600. The default is 30. |
+| `timeout` | How many seconds a service may send nothing while it answers, before the request counts as failed, from 1 to 3600. The default is 5. Raise it for services with slow replies, such as reports. |
 
 Each service has these settings:
 
@@ -304,9 +305,9 @@ What unblame 0.1 can and cannot do:
 
 - **Linux, one machine.** All services run on the machine where unblame runs.
 - **Plain HTTP.** unblame records and replays HTTP between the services in the config file. It cannot read HTTPS. A service that does not speak HTTP, such as a database, can be in the config file with `http = no`. Its traffic is not recorded, and each copy starts it with only what `files` holds.
-- **One request per connection.** The recorders close every connection after one request. Most clients then open a new one. A reply that never ends, like a stream of events, does not work.
+- **One request per connection.** The recorders close every connection after one request. Most clients then open a new one. A reply that never ends does not work. A stream of server-sent events (`text/event-stream`) fails at once, with a message that says streams are not supported.
 - **Bodies up to 16 MiB.** A request or a reply may have a body of at most 16 MiB. unblame holds each message in memory in full, so memory grows with the large messages that are under way at the same time. While it records, a request and a reply of 16 MiB each need about 64 MiB until the exchange is in the file. Each recorder takes up to 256 connections at the same time, so in the worst case, with 256 such exchanges at once, one recorder could need about 16 GiB. `unblame judge` holds the whole recording in memory, and during each replay about three times the traffic to the entry.
-- **Slow services.** A service that sends nothing for 5 seconds counts as failed, both when recording and when replaying.
+- **Slow services.** A service that sends nothing for 5 seconds counts as failed, both when recording and when replaying. The message then names `timeout`. Set `timeout` in the config file to give slow services longer, up to an hour.
 - **One request at a time.** A replay sends the recorded requests one after another, each after the reply to the one before. A failure that needs load, or two requests at the same time, may not show up.
 - **The same state.** A copy must start in the same state as your services did when you recorded. Use `files` for saved data.
 - **No calls out of a copy.** The services of a copy reach each other and nothing else. A call to another machine fails at once, so a replay cannot charge a real card. A service that needs another machine to start does not start in a copy. This does not stop calls through a Unix socket, such as the socket of a local database, and it does not stop files.

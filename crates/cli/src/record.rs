@@ -202,7 +202,7 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
     let guard = Guard::start().map_err(|error| {
         format!("could not start the guard, which stops the services if unblame is killed: {error}")
     })?;
-    let recording = Recording::create(&args.recording)?;
+    let recording = Recording::create(&args.recording, config.timeout)?;
     say(format!(
         "Read {}: {}, customers call {}.",
         args.config.display(),
@@ -293,7 +293,7 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
             copy::show_output(&output)
         ));
     }
-    summary(&args.recording, recorded, &config.entry)
+    summary(&args.recording, recorded, &config.entry, config.timeout)
 }
 
 /// Reads the input from the first process in a thread of its own.
@@ -355,8 +355,9 @@ fn wait_for_command(command: &mut Child, signals: &Receiver<Signal>) -> Stopped 
     }
 }
 
-/// Prints how many requests were recorded, and how many failed.
-fn summary(path: &Path, recorded: u64, entry: &str) -> Result<(), String> {
+/// Prints how many requests were recorded, how many failed, and how many of
+/// them got no reply in time.
+fn summary(path: &Path, recorded: u64, entry: &str, timeout: Duration) -> Result<(), String> {
     let exchanges = unblame_record::load(path)
         .map_err(|error| format!("could not read back {}: {error}", path.display()))?;
     let customers: Vec<_> = exchanges
@@ -373,7 +374,23 @@ fn summary(path: &Path, recorded: u64, entry: &str) -> Result<(), String> {
         path.display()
     ));
     say(failures(entry, customers.len(), failed));
+    let late = exchanges
+        .iter()
+        .filter(|exchange| unblame_record::timed_out(&exchange.reply))
+        .count();
+    if late > 0 {
+        say(too_slow(&plural(late, "request"), timeout));
+    }
     Ok(())
+}
+
+/// Says that `what` got no reply in time, and how to give services more time.
+pub fn too_slow(what: &str, timeout: Duration) -> String {
+    let seconds = usize::try_from(timeout.as_secs()).unwrap_or(usize::MAX);
+    format!(
+        "{what} got no reply, because a service sent nothing for {}. If a service is only slow, raise `timeout` in the config file.",
+        plural(seconds, "second")
+    )
 }
 
 /// Says how many of the requests from customers failed.
@@ -398,11 +415,11 @@ struct Recording<'a> {
 }
 
 impl<'a> Recording<'a> {
-    fn create(path: &'a Path) -> Result<Self, String> {
+    fn create(path: &'a Path, timeout: Duration) -> Result<Self, String> {
         match Recorder::create(path) {
             Ok(recorder) => Ok(Self {
                 path,
-                recorder: Some(recorder),
+                recorder: Some(recorder.with_timeout(timeout)),
             }),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(format!(
                 "{} already exists. unblame never writes over a recording: choose a new name.",
@@ -517,6 +534,11 @@ mod tests {
         );
         assert_eq!(failures("shop", 1, 1), "The one request to shop failed.");
         assert_eq!(
+            too_slow("1 request", Duration::from_secs(1)),
+            "1 request got no reply, because a service sent nothing for 1 second. If a service is only slow, raise `timeout` in the config file."
+        );
+        assert!(too_slow("2 requests", Duration::from_secs(30)).contains("for 30 seconds."));
+        assert_eq!(
             failures("shop", 6, 2),
             "2 of the 6 requests to shop failed."
         );
@@ -563,15 +585,19 @@ mod tests {
     fn a_recording_that_is_not_finished_is_removed() {
         let path = std::env::temp_dir().join(format!("unblame-record-unit-{}", process::id()));
         let _ = fs::remove_file(&path);
-        drop(Recording::create(&path).unwrap());
+        drop(Recording::create(&path, Duration::from_secs(5)).unwrap());
         assert!(!path.exists());
 
-        let recording = Recording::create(&path).unwrap();
-        let error = Recording::create(&path).err().unwrap();
+        let recording = Recording::create(&path, Duration::from_secs(5)).unwrap();
+        let error = Recording::create(&path, Duration::from_secs(5))
+            .err()
+            .unwrap();
         assert!(error.contains("already exists"), "{error}");
         assert_eq!(recording.finish(), Ok(0));
         assert_eq!(unblame_record::load(&path).unwrap().len(), 0);
-        let error = Recording::create(&path).err().unwrap();
+        let error = Recording::create(&path, Duration::from_secs(5))
+            .err()
+            .unwrap();
         assert!(error.contains("never writes over"), "{error}");
         fs::remove_file(&path).unwrap();
     }

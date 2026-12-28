@@ -51,6 +51,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 use unblame_http::{Request, Response};
 use unblame_record::Exchange;
 
@@ -121,6 +122,22 @@ pub fn replay(
     service: &str,
     address: SocketAddr,
 ) -> io::Result<Vec<Answer>> {
+    replay_with_timeout(recording, service, address, unblame_http::TIMEOUT)
+}
+
+/// Like [`replay`], but each read or write may wait for `timeout` instead of
+/// [`unblame_http::TIMEOUT`]. A request that gets no reply in time has a
+/// reason that says so, made by [`unblame_record::reason`].
+///
+/// # Errors
+///
+/// The same as for [`replay`].
+pub fn replay_with_timeout(
+    recording: &[Exchange],
+    service: &str,
+    address: SocketAddr,
+    timeout: Duration,
+) -> io::Result<Vec<Answer>> {
     if !address.ip().is_loopback() {
         return Err(invalid(format!("{address} is not on this machine")));
     }
@@ -138,7 +155,8 @@ pub fn replay(
     let answers = exchanges.into_iter().map(|exchange| Answer {
         request: exchange.request.clone(),
         recorded: exchange.reply.clone(),
-        replayed: unblame_http::send(address, &exchange.request).map_err(|error| error.to_string()),
+        replayed: unblame_http::send_with_timeout(address, &exchange.request, timeout)
+            .map_err(|error| unblame_record::reason(&error)),
     });
     Ok(answers.collect())
 }

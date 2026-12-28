@@ -245,6 +245,29 @@ fn judge_goes_on_when_nobody_reads_its_output() {
     test.assert_clean();
 }
 
+/// unblame 0.1 wrote version 1 of the format. Its records are laid out the
+/// same as in version 2, so a version 2 file with `1` in its version field is
+/// what unblame 0.1 would have written.
+#[test]
+fn a_version_1_recording_can_still_be_judged() {
+    let test = Test::new("version1");
+    let recording = test.record();
+    let path = test.dir.join(recording);
+    let mut bytes = fs::read(&path).unwrap();
+    assert_eq!(
+        &bytes[8..12],
+        2u32.to_le_bytes(),
+        "new recordings are version 2"
+    );
+    bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+    fs::write(&path, bytes).unwrap();
+
+    let config = test.config("demo.conf", &demo_conf());
+    let run = test.unblame(&["judge", "-c", &config, "--replays", "1", recording]);
+    run.assert(0, &["The cause is payment."], &[]);
+    test.assert_clean();
+}
+
 #[test]
 fn nothing_is_tested_if_the_first_replay_does_not_match_the_recording() {
     let test = Test::new("mismatch");

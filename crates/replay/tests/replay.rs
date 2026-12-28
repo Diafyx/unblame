@@ -2,10 +2,12 @@
 
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{Duration, Instant};
 use unblame_http::{Request, Response};
-use unblame_record::Exchange;
+use unblame_record::{Exchange, Recorder};
 use unblame_replay::{Answer, Reply, failed, replay};
 
 /// Starts a service that answers with the path it was asked for, and `500`
@@ -88,6 +90,58 @@ fn the_address_in_a_recorded_request_is_never_contacted() {
     assert_eq!(copy_requests.try_iter().collect::<Vec<_>>(), [request]);
     real.set_nonblocking(true).unwrap();
     assert_eq!(real.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+}
+
+/// The largest body that must pass, as the issue asks. Not `MAX_BODY`, so
+/// this test fails if the limit is lowered.
+const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+
+/// Records a request and a reply of 16 MiB each, reads the file back, and
+/// replays it against a fresh service that answers the same way.
+#[test]
+fn a_request_and_a_reply_of_16_mib_are_recorded_and_replayed() {
+    let began = Instant::now();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("replay-16-mib.unblame");
+    let _ = std::fs::remove_file(&path);
+    let reversing = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            unblame_http::serve(&listener, |request| {
+                let mut body = request.body;
+                body.reverse();
+                Response::new(200, body)
+            })
+        });
+        address
+    };
+    let body: Vec<u8> = (0..SIXTEEN_MIB)
+        .map(|i| u8::try_from(i % 253).unwrap())
+        .collect();
+    let request = Request::post("/upload", body).with_header("host", "files");
+
+    let recorder = Recorder::create(&path).unwrap();
+    let watched = recorder.watch("files", reversing()).unwrap();
+    unblame_http::send(watched, &request).unwrap();
+    recorder.finish().unwrap();
+    let recording = unblame_record::load(&path).unwrap();
+    assert_eq!(recording[0].request, request);
+
+    let answers = replay(&recording, "files", reversing()).unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].request, request);
+    assert!(!answers[0].differs());
+    assert_eq!(
+        answers[0].replayed.as_ref().unwrap().body.len(),
+        SIXTEEN_MIB
+    );
+    // Far more than it takes. Work that grows with the square of the size
+    // would take much longer.
+    assert!(
+        began.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        began.elapsed()
+    );
 }
 
 #[test]

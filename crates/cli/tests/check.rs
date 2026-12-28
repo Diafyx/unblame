@@ -470,12 +470,16 @@ fn the_demo_shop_starts_and_stops() {
             "  payment  ready at 127.0.0.1:",
             "  shop     ready at 127.0.0.1:",
             ", the entry",
-            "Starting the old version of stock, payment and shop, and the new version of the rest:",
+            "Starting the old version of every service:",
             "Every service starts and stops. 3 changes can be tested: stock, payment and shop.",
         ],
         &[],
     );
     assert_eq!(run.stdout().matches("Stopped them again.").count(), 2);
+    assert!(
+        !run.stdout().contains("the rest"),
+        "every service has an old version"
+    );
     assert_eq!(run.stderr(), "");
     test.assert_clean();
 }
@@ -595,6 +599,9 @@ fn the_old_versions_are_checked_too() {
          [a]\n\
          new = READY\n\
          old = sh -c 'echo old is broken; exit 4'\n\
+         address = printed\n\
+         [b]\n\
+         new = READY\n\
          address = printed\n",
     );
     test.run(&["check"]).assert(

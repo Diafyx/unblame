@@ -78,7 +78,7 @@ Starting the new version of every service:
   prices  ready at 127.0.0.1:35441 after 0.1 s
   shop    ready at 127.0.0.1:35937 after 0.1 s, the entry
   Stopped them again.
-Starting the old version of prices and shop, and the new version of the rest:
+Starting the old version of every service:
   prices  ready at 127.0.0.1:35571 after 0.1 s
   shop    ready at 127.0.0.1:43297 after 0.1 s, the entry
   Stopped them again.
@@ -231,6 +231,9 @@ Exit codes:
   1   A problem with the config file, the recording or a service
   2   A wrong command line
   3   judge found no cause
+
+New to unblame? Start with the user guide:
+https://github.com/Diafyx/unblame/blob/main/docs/guide.md
 
 The config file is explained at
 https://github.com/Diafyx/unblame/blob/main/crates/cli/CONFIG.md

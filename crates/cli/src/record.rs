@@ -209,7 +209,19 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
         plural(config.services.len(), "service"),
         config.entry
     ));
-    say("Starting the new version of every service, with a recorder in front of each one:");
+    let not_http = |name: &str| {
+        config
+            .services
+            .iter()
+            .any(|service| service.name == name && !service.http)
+    };
+    if config.services.iter().all(|service| service.http) {
+        say("Starting the new version of every service, with a recorder in front of each one:");
+    } else {
+        say(
+            "Starting the new version of every service, with a recorder in front of each one that speaks HTTP:",
+        );
+    }
     let width = config
         .services
         .iter()
@@ -222,12 +234,22 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
         copy::new_versions,
         &guard,
         &mut |name, address, took| {
+            let note = if not_http(name) {
+                ", not recorded (http = no)"
+            } else {
+                ""
+            };
             say(format!(
-                "  {name:width$}  ready at {address} after {:.1} s",
+                "  {name:width$}  ready at {address} after {:.1} s{note}",
                 took.as_secs_f64()
             ));
         },
         &mut |name, address| {
+            // The others call it directly, so none of its traffic is
+            // recorded. It is never the entry: the config file says so.
+            if not_http(name) {
+                return Ok(address);
+            }
             let front = recording.recorder().watch(name, address)?;
             if name == config.entry {
                 entry = Some(front);

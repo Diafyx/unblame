@@ -71,6 +71,9 @@ pub struct Service {
     pub address: Address,
     /// A folder to copy into the service's own folder before it starts.
     pub files: Option<PathBuf>,
+    /// Whether the service speaks HTTP. A service that does not, such as a
+    /// database, gets no recorder in front of it.
+    pub http: bool,
 }
 
 /// How unblame learns where a service listens.
@@ -193,7 +196,7 @@ struct Section<'a> {
 }
 
 const TOP_KEYS: [&str; 2] = ["entry", "wait"];
-const SERVICE_KEYS: [&str; 4] = ["old", "new", "address", "files"];
+const SERVICE_KEYS: [&str; 5] = ["old", "new", "address", "files", "http"];
 
 /// Reads a config file. `here` is the folder that holds it, as an absolute
 /// path. Relative paths in the file start there.
@@ -345,6 +348,19 @@ fn build(
         .iter()
         .map(|section| service(section, &names, here))
         .collect::<Result<Vec<_>, _>>()?;
+    let entry_section = sections
+        .iter()
+        .find(|section| section.name == entry.value)
+        .expect("the entry is one of the services");
+    if let Some(http) = entry_section.settings.get("http") {
+        return Err(Error::new(
+            http.line,
+            format!(
+                "the entry `{}` has `http = no`, but the entry must speak HTTP: unblame records the requests that customers send to it, and sends them again.",
+                entry.value
+            ),
+        ));
+    }
     Ok(Config {
         entry: entry.value.to_owned(),
         wait: Duration::from_secs(wait),
@@ -381,6 +397,16 @@ fn service(section: &Section<'_>, names: &[&str], here: &Path) -> Result<Service
         ));
     };
     let old = command("old")?;
+    let http = match settings.get("http") {
+        None => true,
+        Some(setting) if setting.value == "no" => false,
+        Some(setting) => {
+            return Err(Error::new(
+                setting.line,
+                "`http` can only be `no`, for a service that does not speak HTTP, such as a database. Leave it out for a service that speaks HTTP.",
+            ));
+        }
+    };
     let files = match settings.get("files") {
         None => None,
         Some(setting) => {
@@ -403,6 +429,7 @@ fn service(section: &Section<'_>, names: &[&str], here: &Path) -> Result<Service
         old,
         address,
         files,
+        http,
     })
 }
 
@@ -822,6 +849,16 @@ new = 'stock server' --listen 127.0.0.1:{port} --config {here}/stock.conf
             2,
             "none of them can start first: a, b",
         ),
+        (
+            "entry = a\n[a]\nnew = a {port} {b}\n[b]\nnew = b {port}\nhttp = yes\n",
+            6,
+            "`http` can only be `no`",
+        ),
+        (
+            "entry = a\n[a]\nnew = a {port} {b}\nhttp = no\n[b]\nnew = b {port}\n",
+            4,
+            "the entry must speak HTTP",
+        ),
     ];
 
     #[test]
@@ -858,6 +895,19 @@ new = 'stock server' --listen 127.0.0.1:{port} --config {here}/stock.conf
         let config = parse(text, &here()).unwrap();
         assert_eq!(config.services[0].address, Address::Printed);
         assert_eq!(config.changes(), ["a"]);
+    }
+
+    #[test]
+    fn a_service_can_say_that_it_does_not_speak_http() {
+        let text =
+            "entry = shop\n[shop]\nnew = shop {port} {db}\n[db]\nnew = db {port}\nhttp = no\n";
+        let config = parse(text, &here()).unwrap();
+        let http: Vec<(&str, bool)> = config
+            .services
+            .iter()
+            .map(|service| (service.name.as_str(), service.http))
+            .collect();
+        assert_eq!(http, [("db", false), ("shop", true)]);
     }
 
     #[test]

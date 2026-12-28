@@ -183,6 +183,74 @@ fn a_service_that_does_not_answer_is_recorded() {
     assert!(load(&path).unwrap()[0].reply.is_err());
 }
 
+/// The largest body that must pass, as the issue asks. Not `MAX_BODY`, so
+/// these tests fail if the limit is lowered.
+const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+
+/// Bytes that are not all the same, so a piece that is lost or moved shows.
+fn large_body(size: usize, seed: u8) -> Vec<u8> {
+    (0..size)
+        .map(|i| u8::try_from(i % 251).unwrap() ^ seed)
+        .collect()
+}
+
+#[test]
+fn a_request_and_a_reply_of_16_mib_are_passed_on_and_recorded() {
+    let path = path("16-mib.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    // The reply is the request body turned around, so both directions
+    // carry 16 MiB and any change on the way shows.
+    let service = start(|request| {
+        let mut body = request.body;
+        body.reverse();
+        Response::new(200, body)
+    });
+    let watched = recorder.watch("files", service).unwrap();
+
+    let body = large_body(SIXTEEN_MIB, 1);
+    let request = Request::post("/upload", body.clone()).with_header("host", "files");
+    let reply = send(watched, &request).unwrap();
+    let mut reversed = body;
+    reversed.reverse();
+    assert_eq!(reply, Response::new(200, reversed));
+    assert_eq!(recorder.finish().unwrap(), 1);
+
+    let exchanges = load(&path).unwrap();
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(exchanges[0].request, request);
+    assert_eq!(exchanges[0].reply, Ok(reply));
+}
+
+#[test]
+fn a_body_over_16_mib_is_refused_with_its_limit_and_recorded() {
+    let path = path("over-16-mib.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let over = SIXTEEN_MIB + 1;
+
+    // A request over the limit never reaches the service.
+    let watched = recorder.watch("echo", start(echo)).unwrap();
+    let reply = send_raw(
+        watched,
+        &format!("POST / HTTP/1.1\r\ncontent-length: {over}\r\n\r\n"),
+    );
+    assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    assert!(reply.ends_with("the body is larger than 16 MiB"), "{reply}");
+
+    // A reply over the limit is not passed on. The caller gets 502, and the
+    // recording says why.
+    let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {over}\r\n\r\n");
+    let service = start_raw(Box::leak(reply.into_boxed_str()));
+    let watched = recorder.watch("big", service).unwrap();
+    let reply = send(watched, &Request::new("GET", "/")).unwrap();
+    assert_eq!(reply.status, 502);
+    assert_eq!(recorder.finish().unwrap(), 1);
+    let exchanges = load(&path).unwrap();
+    assert_eq!(
+        exchanges[0].reply,
+        Err("the body is larger than 16 MiB".to_owned())
+    );
+}
+
 #[test]
 fn traffic_after_the_end_passes_but_is_not_recorded() {
     let path = path("after.unblame");

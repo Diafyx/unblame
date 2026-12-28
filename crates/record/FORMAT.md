@@ -1,6 +1,6 @@
 # The recording file format
 
-Version 1. `src/format.rs` writes and reads it.
+Version 2. `src/format.rs` writes it, and reads versions 1 and 2. [Versions](#versions) says what changed.
 
 A recording holds the traffic between services: every request, with its reply. It is built so that a file that was cut off or damaged is always noticed, and every complete exchange before that point can still be read.
 
@@ -11,7 +11,7 @@ All numbers are unsigned and little-endian: the lowest byte comes first.
 | Part | Size | Content |
 | --- | --- | --- |
 | Magic | 8 bytes | `UNBLAME` and a line feed (`0a`) |
-| Version | 4 bytes | `1` |
+| Version | 4 bytes | `2` |
 | Records | | One exchange record for each exchange, then one end record |
 
 Nothing follows the end record. A file without one is cut off, even if its last exchange is complete: the recorder was stopped before it finished, or the end of the file was lost.
@@ -22,10 +22,12 @@ A reader must refuse a version it does not know.
 
 | Part | Size | Content |
 | --- | --- | --- |
-| Length | 4 bytes | Size of the payload in bytes, at most 8 MiB |
+| Length | 4 bytes | Size of the payload in bytes, at most 40 MiB |
 | Payload checksum | 4 bytes | CRC-32C of the payload |
 | Head checksum | 4 bytes | CRC-32C of the 8 bytes before it |
 | Payload | Length | See below |
+
+40 MiB is 41,943,040 bytes. The largest exchange the HTTP library lets through needs about 33.6 MiB: a request and a reply with a body of 16 MiB and 100 header lines of 8 KiB each. The rest is room for the name of the service. A reader treats a longer payload as damage.
 
 The length has its own checksum, so a damaged length is not mistaken for a file that is cut off.
 
@@ -84,7 +86,7 @@ A complete file with one exchange: `POST /reserve` with the body `a=1`, answered
 
 ```text
 55 4e 42 4c 41 4d 45 0a  magic: "UNBLAME" and a line feed
-01 00 00 00  version: 1
+02 00 00 00  version: 2
 59 00 00 00  payload length: 89
 41 4c c2 cb  CRC-32C of the payload
 44 67 c5 77  CRC-32C of the 8 bytes before
@@ -115,6 +117,15 @@ ae 81 c6 23  CRC-32C of the 8 bytes before
 02  kind: end
 01 00 00 00 00 00 00 00  number of exchanges: 1
 ```
+
+## Versions
+
+| Version | Written by | Largest payload | What changed |
+| --- | --- | --- | --- |
+| 2 | unblame 0.2 | 40 MiB | The largest payload, so that bodies of 16 MiB fit |
+| 1 | unblame 0.1 | 8 MiB | The first version |
+
+The bytes are laid out the same way in both versions. Only the largest payload differs. A reader of version 2 reads version 1 files with the limit of version 1. A reader that knows only version 1 refuses a version 2 file as a version it does not know, instead of reporting a large record as damage.
 
 ## Changing the format
 

@@ -66,8 +66,10 @@ pub const MAX_LINE: usize = 8 * 1024;
 /// The most header lines in one message.
 pub const MAX_HEADERS: usize = 100;
 
-/// The largest body, in bytes.
-pub const MAX_BODY: usize = 1024 * 1024;
+/// The largest body, in bytes: 16 MiB. A message is held in memory in full,
+/// so a connection can need this much for the request and again for the
+/// reply.
+pub const MAX_BODY: usize = 16 * 1024 * 1024;
 
 /// How long one read or one write on a connection may wait.
 pub const TIMEOUT: Duration = Duration::from_secs(5);
@@ -78,6 +80,9 @@ pub const MAX_CONNECTIONS: usize = 256;
 
 /// The most interim responses, such as `100 Continue`, before the real one.
 const MAX_INTERIM: usize = 100;
+
+/// The room set aside for a body before its bytes arrive.
+const FIRST_READ: usize = 64 * 1024;
 
 /// Header names and values, in order.
 type Headers = Vec<(String, String)>;
@@ -610,18 +615,28 @@ fn parse_status(code: &str) -> Option<u16> {
     code.parse().ok().filter(|status| *status >= 100)
 }
 
+/// Reads a body of a known size. Memory grows with the bytes that arrive, not
+/// with the size that the sender states, so a sender that states 16 MiB and
+/// sends nothing holds no more than a small buffer.
 fn read_body(reader: &mut impl BufRead, length: usize) -> io::Result<Vec<u8>> {
     if length > MAX_BODY {
-        return Err(bad("the body is larger than 1 MiB"));
+        return Err(too_large());
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).map_err(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
-            cut_off()
-        } else {
-            error
-        }
-    })?;
+    let mut body = Vec::new();
+    while body.len() < length {
+        // Twice the room each time, but never more than `length` in all.
+        let start = body.len();
+        let step = (length - start).min(start.max(FIRST_READ));
+        body.reserve_exact(step);
+        body.resize(start + step, 0);
+        reader.read_exact(&mut body[start..]).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                cut_off()
+            } else {
+                error
+            }
+        })?;
+    }
     Ok(body)
 }
 
@@ -647,7 +662,7 @@ fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
             return Ok(body);
         }
         if size > MAX_BODY - body.len() {
-            return Err(bad("the body is larger than 1 MiB"));
+            return Err(too_large());
         }
         body.append(&mut read_body(reader, size)?);
         // `read_line` also takes a line feed alone, and could then miss that
@@ -663,7 +678,7 @@ fn read_to_close(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     // One byte over the limit shows that the body is too large.
     reader.take(MAX_BODY as u64 + 1).read_to_end(&mut body)?;
     if body.len() > MAX_BODY {
-        return Err(bad("the body is larger than 1 MiB"));
+        return Err(too_large());
     }
     Ok(body)
 }
@@ -695,7 +710,7 @@ fn write_message(
     body: &[u8],
 ) -> io::Result<()> {
     if body.len() > MAX_BODY {
-        return Err(bad("the body is larger than 1 MiB"));
+        return Err(too_large());
     }
     let mut head = format!("{first}\r\n");
     for (name, value) in headers {
@@ -781,6 +796,13 @@ fn reason(status: u16) -> &'static str {
         504 => "Gateway Timeout",
         _ => "Unknown",
     }
+}
+
+fn too_large() -> io::Error {
+    bad(&format!(
+        "the body is larger than {} MiB",
+        MAX_BODY / 1024 / 1024
+    ))
 }
 
 fn bad(message: &str) -> io::Error {
@@ -891,7 +913,7 @@ mod tests {
             b"GET / HTTP/1.1\r\ncontent-length: -1\r\n\r\n",
             b"GET / HTTP/1.1\r\ncontent-length:\r\n\r\n",
             b"GET / HTTP/1.1\r\ncontent-length: 1\r\ncontent-length: 1\r\n\r\nx",
-            b"GET / HTTP/1.1\r\ncontent-length: 1048577\r\n\r\n",
+            b"GET / HTTP/1.1\r\ncontent-length: 16777217\r\n\r\n",
             b"GET / HTTP/1.1\r\ncontent-length: 99999999999999999999999\r\n\r\n",
             b"GET / HTTP/1.1\r\nTransfer-Encoding: identity\r\n\r\n",
             b"GET / HTTP/1.1\r\ntransfer-encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
@@ -916,7 +938,8 @@ mod tests {
     }
 
     #[test]
-    fn exactly_100_headers_and_a_1_mib_body_are_allowed() {
+    fn exactly_100_headers_and_a_16_mib_body_are_allowed() {
+        assert_eq!(MAX_BODY, 16 * 1024 * 1024);
         let text = format!(
             "POST / HTTP/1.1\r\n{}content-length: {MAX_BODY}\r\n\r\n{}",
             "a: b\r\n".repeat(99),
@@ -924,6 +947,37 @@ mod tests {
         );
         let request = parse(text.as_bytes()).unwrap();
         assert_eq!((request.headers.len(), request.body.len()), (99, MAX_BODY));
+    }
+
+    /// Memory follows the bytes that arrive, and a body of an odd size gets a
+    /// buffer of exactly its size.
+    #[test]
+    fn a_body_gets_the_room_it_needs_and_no_more() {
+        for size in [
+            0,
+            1,
+            FIRST_READ,
+            FIRST_READ + 1,
+            10 * 1024 * 1024 + 3,
+            MAX_BODY,
+        ] {
+            let text = [
+                format!("POST / HTTP/1.1\r\ncontent-length: {size}\r\n\r\n").into_bytes(),
+                vec![b'x'; size],
+            ]
+            .concat();
+            let body = parse(&text).unwrap().body;
+            assert_eq!((body.len(), body.capacity()), (size, size));
+        }
+        let stated = format!("POST / HTTP/1.1\r\ncontent-length: {MAX_BODY}\r\n\r\nhello");
+        let error = parse(stated.as_bytes()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        let over = format!(
+            "POST / HTTP/1.1\r\ncontent-length: {}\r\n\r\n",
+            MAX_BODY + 1
+        );
+        let error = parse(over.as_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), "the body is larger than 16 MiB");
     }
 
     #[test]
@@ -1015,14 +1069,18 @@ mod tests {
         assert_eq!(read(&[half, half]).unwrap(), MAX_BODY);
         for sizes in [&[half, half, 1][..], &[MAX_BODY + 1]] {
             let error = read(sizes).unwrap_err();
-            assert_eq!(error.to_string(), "the body is larger than 1 MiB");
+            assert_eq!(error.to_string(), "the body is larger than 16 MiB");
         }
         // The size alone is enough. Nothing waits for the bytes, and a number
         // that does not fit in memory does not wrap around.
-        for size in ["100001", "ffffffffffffffff", "10000000000000001"] {
+        for size in ["1000001", "ffffffffffffffff", "10000000000000001"] {
             let text = format!("POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n{size}\r\n");
             let error = parse(text.as_bytes()).unwrap_err();
-            assert_eq!(error.to_string(), "the body is larger than 1 MiB", "{size}");
+            assert_eq!(
+                error.to_string(),
+                "the body is larger than 16 MiB",
+                "{size}"
+            );
         }
     }
 

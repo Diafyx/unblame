@@ -8,10 +8,11 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
-use unblame_http::{Request, Response};
+use unblame_http::{MAX_BODY, MAX_HEADERS, MAX_LINE, Request, Response};
 
-/// The version of the file format that this crate writes and reads.
-pub const VERSION: u32 = 1;
+/// The version of the file format that this crate writes. It reads this one
+/// and every one before it.
+pub const VERSION: u32 = 2;
 
 /// The first bytes of every recording.
 const MAGIC: &[u8; 8] = b"UNBLAME\n";
@@ -19,9 +20,41 @@ const MAGIC: &[u8; 8] = b"UNBLAME\n";
 /// The size of what comes before each payload: its length and two checksums.
 const RECORD_HEAD: usize = 12;
 
-/// The largest payload. The limits in `unblame_http` keep an exchange under
-/// about 4 MiB.
-const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
+
+/// The largest payload in version 2.
+const MAX_PAYLOAD: usize = 40 * MIB;
+
+/// The largest payload in version 1.
+const MAX_PAYLOAD_1: usize = 8 * MIB;
+
+/// The largest exchange payload that the limits of `unblame_http` let
+/// through, without the name of the service: the kind, start and end, the
+/// method and the path from one line, and then for the request and the
+/// reply their headers and body. A header line holds a name and a value, and
+/// each gets a 4-byte length here.
+const LARGEST_EXCHANGE: usize = 1
+    + 8
+    + 8
+    + (4 + 4 + MAX_LINE)
+    + 2 * (4 + MAX_HEADERS * (4 + 4 + MAX_LINE))
+    + 2 * (4 + MAX_BODY)
+    + 1
+    + 2;
+
+// What is left is for the name of the service. 1 MiB is far more than any
+// name needs.
+const _: () = assert!(LARGEST_EXCHANGE + 4 + MIB <= MAX_PAYLOAD);
+
+/// The largest payload in a file of this version, or `None` for a version
+/// this crate cannot read.
+fn max_payload(version: u32) -> Option<usize> {
+    match version {
+        1 => Some(MAX_PAYLOAD_1),
+        VERSION => Some(MAX_PAYLOAD),
+        _ => None,
+    }
+}
 
 // The kinds of record.
 const EXCHANGE: u8 = 1;
@@ -74,7 +107,7 @@ impl fmt::Display for LoadError {
             Problem::NotARecording => f.write_str("the file is not an unblame recording"),
             Problem::UnknownVersion(version) => write!(
                 f,
-                "the recording has format version {version}, and only version {VERSION} can be read"
+                "the recording has format version {version}, and only versions 1 to {VERSION} can be read"
             ),
             Problem::CutOff => write!(
                 f,
@@ -139,9 +172,7 @@ fn read_records(reader: &mut impl Read, exchanges: &mut Vec<Exchange>) -> Result
         return Err(Problem::CutOff);
     }
     let version = u32::from_le_bytes(read_array(reader)?);
-    if version != VERSION {
-        return Err(Problem::UnknownVersion(version));
-    }
+    let max_payload = max_payload(version).ok_or(Problem::UnknownVersion(version))?;
 
     let mut offset = file_header().len() as u64;
     loop {
@@ -155,7 +186,7 @@ fn read_records(reader: &mut impl Read, exchanges: &mut Vec<Exchange>) -> Result
             return Err(damaged());
         }
         let length = usize::try_from(u32::from_le_bytes(length)).map_err(|_| damaged())?;
-        if length > MAX_PAYLOAD {
+        if length > max_payload {
             return Err(damaged());
         }
         let payload = read_up_to(reader, length)?;
@@ -199,7 +230,11 @@ pub fn file_header() -> Vec<u8> {
 
 /// The record for one exchange.
 pub fn exchange_record(exchange: &Exchange) -> io::Result<Vec<u8>> {
-    let mut payload = vec![EXCHANGE];
+    // Set aside the exact size, so a large exchange is never moved to a
+    // larger buffer while it is written.
+    let mut payload = Vec::with_capacity(RECORD_HEAD + exchange_size(exchange));
+    payload.extend(empty_record());
+    payload.push(EXCHANGE);
     payload.extend(exchange.start.to_le_bytes());
     payload.extend(exchange.end.to_le_bytes());
     put_bytes(&mut payload, exchange.service.as_bytes())?;
@@ -219,26 +254,67 @@ pub fn exchange_record(exchange: &Exchange) -> io::Result<Vec<u8>> {
             put_bytes(&mut payload, reason.as_bytes())?;
         }
     }
-    record(&payload)
+    seal(payload)
 }
 
 /// The last record. It holds the number of exchanges in the file.
 pub fn end_record(count: u64) -> io::Result<Vec<u8>> {
-    let mut payload = vec![END];
+    let mut payload = empty_record();
+    payload.push(END);
     payload.extend(count.to_le_bytes());
-    record(&payload)
+    seal(payload)
 }
 
-/// Puts the length and the checksums in front of a payload.
-fn record(payload: &[u8]) -> io::Result<Vec<u8>> {
+/// The size of the payload that [`exchange_record`] writes for `exchange`.
+fn exchange_size(exchange: &Exchange) -> usize {
+    let headers = |headers: &[(String, String)]| {
+        4 + headers
+            .iter()
+            .map(|(name, value)| 4 + name.len() + 4 + value.len())
+            .sum::<usize>()
+    };
+    let request = &exchange.request;
+    let reply = match &exchange.reply {
+        Ok(response) => 2 + headers(&response.headers) + 4 + response.body.len(),
+        Err(reason) => 4 + reason.len(),
+    };
+    1 + 8
+        + 8
+        + (4 + exchange.service.len())
+        + (4 + request.method.len())
+        + (4 + request.path.len())
+        + headers(&request.headers)
+        + (4 + request.body.len())
+        + 1
+        + reply
+}
+
+/// Room for the head of a record. The payload is written after it, so a
+/// large payload is not copied again to put the head in front.
+fn empty_record() -> Vec<u8> {
+    vec![0; RECORD_HEAD]
+}
+
+/// Fills in the head of a record from [`empty_record`]: the length of the
+/// payload and the two checksums.
+fn seal(mut record: Vec<u8>) -> io::Result<Vec<u8>> {
+    let payload = &record[RECORD_HEAD..];
     if payload.len() > MAX_PAYLOAD {
         return Err(too_large());
     }
-    let mut record = size(payload.len())?.to_vec();
-    record.extend(crc32c(payload).to_le_bytes());
-    record.extend(crc32c(&record).to_le_bytes());
-    record.extend(payload);
+    let length = size(payload.len())?;
+    let payload_crc = crc32c(payload).to_le_bytes();
+    record[..4].copy_from_slice(&length);
+    record[4..8].copy_from_slice(&payload_crc);
+    let head_crc = crc32c(&record[..8]).to_le_bytes();
+    record[8..RECORD_HEAD].copy_from_slice(&head_crc);
     Ok(record)
+}
+
+/// The record for a payload that is already complete.
+#[cfg(test)]
+fn record(payload: &[u8]) -> io::Result<Vec<u8>> {
+    seal([&empty_record(), payload].concat())
 }
 
 fn put_bytes(payload: &mut Vec<u8>, bytes: &[u8]) -> io::Result<()> {
@@ -490,6 +566,102 @@ mod tests {
             assert!(damaged, "{name}: {error:?}");
         }
         assert!(record(&vec![0; MAX_PAYLOAD + 1]).is_err());
+    }
+
+    /// A file with this version in its head and these records.
+    fn file_of_version(version: u32, records: &[Vec<u8>]) -> Vec<u8> {
+        [&MAGIC[..], &version.to_le_bytes(), &records.concat()].concat()
+    }
+
+    fn with_body(size: usize) -> Exchange {
+        Exchange {
+            request: Request::post("/upload", vec![7; size]),
+            ..exchanges()[0].clone()
+        }
+    }
+
+    #[test]
+    fn a_version_1_file_still_loads() {
+        let [shop, stock] = exchanges();
+        let records = [
+            exchange_record(&stock).unwrap(),
+            exchange_record(&shop).unwrap(),
+            end_record(2).unwrap(),
+        ];
+        assert_eq!(
+            read(&mut &file_of_version(1, &records)[..]).unwrap(),
+            exchanges()
+        );
+        assert_eq!(file_of_version(2, &records), file());
+    }
+
+    /// A payload over 8 MiB was damage in version 1, and still is in a
+    /// version 1 file.
+    #[test]
+    fn the_largest_payload_depends_on_the_version() {
+        let large = with_body(9 * MIB);
+        let records = [exchange_record(&large).unwrap(), end_record(1).unwrap()];
+        assert!(records[0].len() > RECORD_HEAD + MAX_PAYLOAD_1);
+        let file = file_of_version(2, &records);
+        assert_eq!(read(&mut &file[..]).unwrap(), [large]);
+        let error = error(&file_of_version(1, &records));
+        assert!(
+            matches!(error.problem, Problem::Damaged { offset: 12 }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_version_is_refused() {
+        for version in [0, 3, u32::MAX] {
+            let error = error(&file_of_version(version, &[end_record(0).unwrap()]));
+            assert!(matches!(error.problem, Problem::UnknownVersion(v) if v == version));
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the recording has format version {version}, and only versions 1 to 2 can be read"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_size_of_a_record_is_known_in_advance() {
+        let [shop, stock] = exchanges();
+        for exchange in [shop, stock, with_body(3)] {
+            let record = exchange_record(&exchange).unwrap();
+            assert_eq!(record.len(), RECORD_HEAD + exchange_size(&exchange));
+            assert_eq!(record.capacity(), record.len());
+        }
+    }
+
+    /// The largest request and reply the HTTP library lets through: 100
+    /// header lines of 8 KiB each and a body of 16 MiB. They fit in one
+    /// record, within [`LARGEST_EXCHANGE`].
+    #[test]
+    fn the_largest_exchange_fits_in_a_record() {
+        // `name: value` and the line ending, 8 KiB in all.
+        let value = "v".repeat(MAX_LINE - "a: \r\n".len());
+        let headers: Vec<_> = (0..MAX_HEADERS)
+            .map(|_| ("a".to_owned(), value.clone()))
+            .collect();
+        // `METHOD PATH HTTP/1.1` and the line ending, 8 KiB in all.
+        let path = format!("/{}", "p".repeat(MAX_LINE - "POST / HTTP/1.1\r\n".len()));
+        let mut request = Request::post(&path, vec![1; MAX_BODY]);
+        request.headers.clone_from(&headers);
+        let mut response = Response::new(200, vec![2; MAX_BODY]);
+        response.headers = headers;
+        let exchange = Exchange {
+            service: "shop".to_owned(),
+            start: 0,
+            end: 1,
+            request,
+            reply: Ok(response),
+        };
+        let record = exchange_record(&exchange).unwrap();
+        let file = file_of_version(2, &[record.clone(), end_record(1).unwrap()]);
+        assert!(record.len() - RECORD_HEAD <= LARGEST_EXCHANGE + 4 + "shop".len());
+        assert_eq!(read(&mut &file[..]).unwrap(), [exchange]);
     }
 
     #[test]

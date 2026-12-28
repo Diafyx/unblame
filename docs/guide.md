@@ -304,7 +304,8 @@ What unblame 0.1 can and cannot do:
 
 - **Linux, one machine.** All services run on the machine where unblame runs.
 - **Plain HTTP.** unblame records and replays HTTP between the services in the config file. It cannot read HTTPS. A service that does not speak HTTP, such as a database, can be in the config file with `http = no`. Its traffic is not recorded, and each copy starts it with only what `files` holds.
-- **One request per connection.** The recorders close every connection after one request. Most clients then open a new one. A request or a reply may have a body of at most 1 MiB, and a reply that never ends, like a stream of events, does not work.
+- **One request per connection.** The recorders close every connection after one request. Most clients then open a new one. A reply that never ends, like a stream of events, does not work.
+- **Bodies up to 16 MiB.** A request or a reply may have a body of at most 16 MiB. unblame holds each message in memory in full, so memory grows with the large messages that are under way at the same time. While it records, a request and a reply of 16 MiB each need about 64 MiB until the exchange is in the file. Each recorder takes up to 256 connections at the same time, so in the worst case, with 256 such exchanges at once, one recorder could need about 16 GiB. `unblame judge` holds the whole recording in memory, and during each replay about three times the traffic to the entry.
 - **Slow services.** A service that sends nothing for 5 seconds counts as failed, both when recording and when replaying.
 - **One request at a time.** A replay sends the recorded requests one after another, each after the reply to the one before. A failure that needs load, or two requests at the same time, may not show up.
 - **The same state.** A copy must start in the same state as your services did when you recorded. Use `files` for saved data.

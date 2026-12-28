@@ -9,6 +9,7 @@ use crate::check;
 use crate::config::{Command, Config, Service};
 use crate::copy::Copy;
 use crate::guard::Guard;
+use crate::{say, tell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
@@ -86,7 +87,7 @@ pub fn main(judging: &Judging) -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(NO_CAUSE),
         Err(error) => {
-            eprintln!("error: {error}");
+            tell(format_args!("error: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -128,21 +129,21 @@ fn run(judging: &Judging) -> Result<bool, String> {
                 || "the new version of every service".to_owned(),
                 |service| format!("the old version of {service}"),
             );
-            eprintln!("Copy {copies}: {what}");
+            tell(format_args!("Copy {copies}: {what}"));
             start(&config, undone.copied(), &guard).map_err(|error| {
                 if undone.is_some() {
-                    eprintln!(
+                    tell(format_args!(
                         "  It did not start, so that change cannot be tested: {}",
                         error.replace('\n', "\n  ")
-                    );
+                    ));
                 }
                 io::Error::other(format!("could not start {what}: {error}"))
             })
         },
     )
     .map_err(|error| error.to_string())?;
-    println!("Undoing the change to one service at a time");
-    println!("{report}");
+    say("Undoing the change to one service at a time");
+    say(&report);
     Ok(!report.causes().is_empty())
 }
 

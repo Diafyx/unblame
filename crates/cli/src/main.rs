@@ -10,6 +10,12 @@
 //! also if it is killed. See [`guard`] for how. The services of a copy that
 //! check or judge starts share a network namespace of their own, so they
 //! cannot reach other machines.
+//!
+//! Everything unblame prints goes through [`say`] and [`tell`], not
+//! `println!` and `eprintln!`. Those two panic when nobody reads the output
+//! any more, such as after `unblame check | head -1`.
+
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod check;
 mod config;
@@ -19,8 +25,22 @@ mod judge;
 mod record;
 
 use std::ffi::OsString;
+use std::fmt::Display;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// Prints a line to the normal output. If nobody reads it any more, the line
+/// is lost and unblame goes on, so it still stops every service it started
+/// and exits with the code it would have had.
+pub(crate) fn say(line: impl Display) {
+    let _ = writeln!(io::stdout(), "{line}");
+}
+
+/// Prints a line to the error output, the same way as [`say`].
+pub(crate) fn tell(line: impl Display) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
 
 const HELP: &str = "\
 unblame finds which change broke your services, by replaying their traffic
@@ -83,17 +103,19 @@ fn main() -> ExitCode {
     let action = match parse_args(&args) {
         Ok(action) => action,
         Err(error) => {
-            eprintln!("error: {error}\nRun `unblame --help` to see how to use it.");
+            tell(format_args!(
+                "error: {error}\nRun `unblame --help` to see how to use it."
+            ));
             return ExitCode::from(USAGE_ERROR);
         }
     };
     let result = match action {
         Action::Help => {
-            println!("{HELP}");
+            say(HELP);
             Ok(())
         }
         Action::Version => {
-            println!("unblame {}", env!("CARGO_PKG_VERSION"));
+            say(format_args!("unblame {}", env!("CARGO_PKG_VERSION")));
             Ok(())
         }
         Action::Check(path) => check::run(&path),
@@ -112,7 +134,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            tell(format_args!("error: {error}"));
             ExitCode::FAILURE
         }
     }

@@ -21,9 +21,10 @@
 use crate::check;
 use crate::copy::{self, Copy};
 use crate::guard::Guard;
+use crate::say;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::net::SocketAddr;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -202,7 +203,7 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
         format!("could not start the guard, which stops the services if unblame is killed: {error}")
     })?;
     let recording = Recording::create(&args.recording)?;
-    say(&format!(
+    say(format!(
         "Read {}: {}, customers call {}.",
         args.config.display(),
         plural(config.services.len(), "service"),
@@ -221,7 +222,7 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
         copy::new_versions,
         &guard,
         &mut |name, address, took| {
-            say(&format!(
+            say(format!(
                 "  {name:width$}  ready at {address} after {:.1} s",
                 took.as_secs_f64()
             ));
@@ -239,7 +240,7 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
     say(
         "The recording holds everything the services send, with any passwords and personal data. Keep it private, and do not record real customers.",
     );
-    say(&format!("Send your requests to {entry}"));
+    say(format!("Send your requests to {entry}"));
 
     let stopped = if args.command.is_empty() {
         say("Recording. Press Enter to stop.");
@@ -262,10 +263,10 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
     match stopped {
         Stopped::Enter => {}
         Stopped::Gone => say("unblame was stopped, so the recording ends here."),
-        Stopped::CommandEnded(status) => say(&format!("The command ended ({status}).")),
+        Stopped::CommandEnded(status) => say(format!("The command ended ({status}).")),
     }
     for (name, status, output) in ended {
-        say(&format!(
+        say(format!(
             "Note: `{name}` stopped by itself during the recording ({status}). Requests to it after that failed.{}",
             copy::show_output(&output)
         ));
@@ -305,7 +306,7 @@ fn wait_for_enter(signals: &Receiver<Signal>) -> Stopped {
 /// of the first process, like any program the user starts there.
 fn run_command(command: &[OsString], entry: SocketAddr, group: i32) -> Result<Child, String> {
     let (program, args) = command.split_first().expect("the command is not empty");
-    say(&format!(
+    say(format!(
         "Running {} with {ENTRY_VARIABLE}={entry}. The recording stops when it ends.",
         program.to_string_lossy()
     ));
@@ -344,12 +345,12 @@ fn summary(path: &Path, recorded: u64, entry: &str) -> Result<(), String> {
         .iter()
         .filter(|exchange| unblame_replay::failed(&exchange.reply))
         .count();
-    say(&format!(
+    say(format!(
         "Recorded {} in {}.",
         plural(usize::try_from(recorded).unwrap_or(usize::MAX), "request"),
         path.display()
     ));
-    say(&failures(entry, customers.len(), failed));
+    say(failures(entry, customers.len(), failed));
     Ok(())
 }
 
@@ -412,12 +413,6 @@ impl Drop for Recording<'_> {
             let _ = fs::remove_file(self.path);
         }
     }
-}
-
-/// Prints a line. Unlike `println!`, it does not stop the program if the
-/// output is gone, for example after Ctrl-C to `unblame record | tee log`.
-fn say(text: &str) {
-    let _ = writeln!(io::stdout(), "{text}");
 }
 
 fn plural(n: usize, thing: &str) -> String {

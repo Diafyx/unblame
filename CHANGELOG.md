@@ -1,0 +1,38 @@
+# Changelog
+
+All notable changes to unblame are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and unblame follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a new minor version may change the command line, the config file and the recording file format.
+
+This file changes only when a release is prepared. Each section becomes the notes of its release on the [releases page](https://github.com/Diafyx/unblame/releases).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-28
+
+The first release. unblame finds which change broke your own HTTP services on one Linux machine, and proves it by replaying recorded traffic with that change undone.
+
+### Added
+
+- `unblame check` starts every service in your config file once, waits until each one accepts connections, and stops them again (#34).
+- `unblame record` starts your services with a recorder in front of each one and saves their traffic in a new file, until you stop it or a command you give ends (#35).
+- `unblame judge` replays a recording against fresh copies of your services, with the change to one service undone at a time, and names the change that caused the failures. It exits with 0 when it names a cause and 3 when it finds none (#36).
+- The config file lists your services, with an `old` and a `new` start command for each service that changed. [`crates/cli/CONFIG.md`](crates/cli/CONFIG.md) explains it (#34).
+- Every replay runs 3 times, or as often as `--replays` says. A change is confirmed or ruled out only when every replay agrees, otherwise the result is "cannot tell" (#33).
+- Every copy that `check` and `judge` start runs in a Linux network namespace of its own, so a replay cannot reach a real system. This needs no root rights (#37).
+- No service is left running when unblame ends, even after `kill -9` (#34).
+- The recording file format, version 1, described in [`crates/record/FORMAT.md`](crates/record/FORMAT.md) (#20, #32).
+- A [user guide](docs/guide.md) with an example that you can run. A test runs its commands, so it stays correct (#38).
+- A demo: a small shop with a planted bug, recorded and judged by `cargo run -p unblame-demo` (#19, #20, #21, #22).
+- The program for x86_64 Linux on the releases page, with a SHA-256 checksum and a signed build attestation.
+
+### Known limits
+
+- Only HTTP/1.1 without TLS. Every connection carries one request and then closes. Chunked messages are read, and passed on with a `content-length` (#32).
+- A message body may be at most 1 MiB.
+- A service that sends nothing for 5 seconds counts as failed.
+- A failure that needs two changes together is not named. The report says so.
+- Calls that do not use the network, such as Unix sockets, are not blocked in a copy.
+- A recording holds everything the services send each other, and nothing is hidden. Record only test traffic.
+- The program on the releases page runs on x86_64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04.
+
+[Unreleased]: https://github.com/Diafyx/unblame/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Diafyx/unblame/releases/tag/v0.1.0

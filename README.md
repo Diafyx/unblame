@@ -38,6 +38,20 @@ Every replay runs three times, each time against a fresh copy. If the copy does 
 
 The [user guide](docs/guide.md) explains how to build unblame, every command and result, and the limits. [CONFIG.md](crates/cli/CONFIG.md) has every rule of the config file.
 
+## Download
+
+The [releases page](https://github.com/Diafyx/unblame/releases) has the `unblame` program for x86_64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04. It needs no Rust. To download the latest release, check it and run it:
+
+```sh
+curl -LO https://github.com/Diafyx/unblame/releases/latest/download/unblame-x86_64-linux.tar.gz
+curl -LO https://github.com/Diafyx/unblame/releases/latest/download/SHA256SUMS
+sha256sum --check SHA256SUMS
+tar -xzf unblame-x86_64-linux.tar.gz
+./unblame-x86_64-linux/unblame --help
+```
+
+With the [GitHub CLI](https://cli.github.com), `gh attestation verify unblame-x86_64-linux.tar.gz --repo Diafyx/unblame` also shows that the release workflow of this repository built the archive. Every change is listed in the [changelog](CHANGELOG.md).
+
 ## Status
 
 Version 0.1.0 finds the cause of a failure in your own HTTP services on one Linux machine. It is early work: expect changes. What it cannot do yet:

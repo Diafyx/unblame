@@ -40,6 +40,7 @@ The shop calls stock, so unblame starts stock first and puts its address where t
   | `old` | The command that starts the version from before the change. Only a service with an `old` command is a change that unblame tests. |
   | `address` | Leave it out, and unblame picks a port and gives it to the service as `{port}`. Write `address = printed` for a service that picks its own port and prints its address, like `127.0.0.1:4000`, as the first line of its output. |
   | `files` | A folder to copy into the service's own folder before it starts, so that it starts from a saved state. The path is from the folder of the config file. |
+  | `http` | Write `http = no` for a service that does not speak HTTP, such as a database or a cache. See [below](#services-that-do-not-speak-http). |
 
 - A service name has small letters, digits, `-` and `_`, and starts with a letter. `port`, `dir` and `here` cannot be names.
 - Each setting appears once. Every mistake is an error that gives the line and says what to do.
@@ -63,6 +64,26 @@ The program is found like this:
 
 - A name without a `/`, like `java`, is looked for on the `PATH`.
 - A path that does not start with `/`, like `./stock-v2`, is taken from the folder of the config file.
+
+## Services that do not speak HTTP
+
+A database, a cache or a message queue speaks a protocol of its own. List it like any other service, with `http = no`:
+
+```ini
+[db]
+new = redis-server --port {port} --dir {dir}
+files = saved-db
+http = no
+
+[shop]
+new = ./shop --port {port} --db {db}
+```
+
+- `unblame check` and `unblame judge` start it in every copy, like any other service. It is ready when it accepts connections.
+- `unblame record` puts no recorder in front of it. The other services get its own address, so they call it directly, and none of its traffic is in the recording.
+- Each copy starts it fresh, in an empty folder of its own, with only what `files` holds. It does not get the data that the real one had while you recorded. Save the data it needs to start in the state of the recording, and give it with `files`.
+- It can have an `old` command too, so a change to it can be tested.
+- The entry cannot have `http = no`, because unblame records the requests that customers send to the entry, and sends them again.
 
 ## Every copy is separate
 

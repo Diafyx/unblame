@@ -210,7 +210,8 @@ Commands:
   check   Start every service in the config file once, wait until each one
           accepts connections, and stop them again
   record  Start the new version of every service, with a recorder in front
-          of each one, and save their traffic in <recording>, a new file.
+          of each HTTP service, and save their traffic in <recording>,
+          a new file.
           Records until you press Enter or Ctrl-C. With a command, runs it
           and stops when it ends. The command finds the address to send to
           in UNBLAME_ENTRY. The recording holds everything the services
@@ -242,7 +243,7 @@ https://github.com/Diafyx/unblame/blob/main/crates/cli/CONFIG.md
 More about each command:
 
 - **`unblame check`** starts the new version of every service once. If some services have an `old` command, it then starts all of those on their old version together, with the rest on the new version. So it shows that every command works, but not every mix of versions.
-- **`unblame record`** runs your services as they really run, on the network of this machine, so they can reach other machines while you record. It never writes over a file: choose a new name for each recording. The command after `--` gets no input, and runs until it ends or you press Ctrl-C. If no request to the entry failed, the result says so, because then there is nothing to find. Record again while the failure happens.
+- **`unblame record`** runs your services as they really run, on the network of this machine, so they can reach other machines while you record. It puts no recorder in front of a service with `http = no`. It never writes over a file: choose a new name for each recording. The command after `--` gets no input, and runs until it ends or you press Ctrl-C. If no request to the entry failed, the result says so, because then there is nothing to find. Record again while the failure happens.
 - **`unblame judge`** first checks that the recording fits the config file: every service in the recording must be in the config file, and at least one request to the entry must have failed. Each copy is fresh, with its own folders and its own network. With the default number of replays, it starts up to `3 × (changes + 1)` copies. It stops early when more replays cannot change a result. The progress lines go to the error output, and the report to the normal output.
 
 `unblame --version` prints the version.
@@ -266,6 +267,7 @@ Each service has these settings:
 | `old` | The command that starts the version from before the change. Only a service with an `old` command is a change that unblame tests. |
 | `address` | Leave it out, and unblame picks a port and gives it to the service as `{port}`. Write `address = printed` for a service that picks its own port and prints its address, like `127.0.0.1:4000`, as the first line of its output. |
 | `files` | A folder to copy into the service's own folder before it starts, so that it starts from a saved state. The path is from the folder of the config file. |
+| `http` | Write `http = no` for a service that does not speak HTTP, such as a database or a cache. See [below](#services-that-do-not-speak-http). |
 
 unblame fills in these words in a command:
 
@@ -278,6 +280,22 @@ unblame fills in these words in a command:
 
 A command is split at spaces. Quotes keep spaces in an argument. There is no shell: to use one, write `sh -c '...'`. A program name without a `/` is looked for on the `PATH`, and a path like `./prices` is taken from the folder of the config file.
 
+### Services that do not speak HTTP
+
+Most systems have a database or a cache. List it like any other service, and add `http = no`:
+
+```ini
+[db]
+new = redis-server --port {port} --dir {dir}
+files = saved-db
+http = no
+
+[shop]
+new = ./shop --port {port} --db {db}
+```
+
+unblame starts it in every copy and stops it again. `unblame record` puts no recorder in front of it, so the other services call it directly and none of its traffic is recorded. Each copy starts it fresh, with only what `files` holds, so save the data it needs in a folder and name it with `files`. The entry must speak HTTP.
+
 [CONFIG.md](../crates/cli/CONFIG.md) has every rule of the file.
 
 ## Limits
@@ -285,7 +303,7 @@ A command is split at spaces. Quotes keep spaces in an argument. There is no she
 What unblame 0.1 can and cannot do:
 
 - **Linux, one machine.** All services run on the machine where unblame runs.
-- **Plain HTTP.** unblame records and replays HTTP between the services in the config file. It cannot read HTTPS. Other traffic, such as calls to a database, is not recorded, and a copy must have what it needs to start, for example with `files`.
+- **Plain HTTP.** unblame records and replays HTTP between the services in the config file. It cannot read HTTPS. A service that does not speak HTTP, such as a database, can be in the config file with `http = no`. Its traffic is not recorded, and each copy starts it with only what `files` holds.
 - **One request per connection.** The recorders close every connection after one request. Most clients then open a new one. A request or a reply may have a body of at most 1 MiB, and a reply that never ends, like a stream of events, does not work.
 - **Slow services.** A service that sends nothing for 5 seconds counts as failed, both when recording and when replaying.
 - **One request at a time.** A replay sends the recorded requests one after another, each after the reply to the one before. A failure that needs load, or two requests at the same time, may not show up.

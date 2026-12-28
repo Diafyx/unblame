@@ -634,7 +634,7 @@ fn the_old_versions_are_checked_too() {
         "entry = a\n\
          [a]\n\
          new = READY\n\
-         old = sh -c 'echo old is broken; exit 4'\n\
+         old = sh -c 'echo old is broken >&2; exit 4'\n\
          address = printed\n\
          [b]\n\
          new = READY\n\

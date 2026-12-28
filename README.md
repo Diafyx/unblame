@@ -4,17 +4,55 @@ Find which change broke your services, and prove it by replaying the failure wit
 
 When several updates go out close together and something breaks, most tools guess the cause. unblame tests it:
 
-1. Record the traffic between your services.
-2. When something fails, replay that traffic in a safe copy with one change undone.
+1. Record the traffic between your services while the failure happens.
+2. Replay that traffic in fresh copies of your services, with one change undone at a time.
 3. If the failure goes away, that change is the cause. If not, try the next one.
 
 Every part is written in Rust with no outside packages.
 
+## How to use it
+
+List your services in a config file, with the commands that start the old and the new version of each one. Then check that they start, record the failure, and let unblame find the cause. With the example of the [user guide](docs/guide.md):
+
+<!-- from the guide -->
+```sh
+cd docs/example
+unblame check
+unblame record orders.unblame -- python3 send-orders.py
+unblame judge orders.unblame
+```
+
+`unblame judge` ends with the result:
+
+<!-- from the guide -->
+```text
+Undoing the change to one service at a time
+2 of 5 recorded requests failed.
+With nothing undone, the same requests fail again (3 replays).
+  prices: confirmed by replay, undoing it fixes 2 of 2 failed requests (3 replays)
+  shop: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+The cause is prices.
+```
+
+Every replay runs three times, each time against a fresh copy. If the copy does not fail like the recording, or the replays do not agree, the result is "cannot tell" instead of a guess. The copies run in a network of their own, so a replay cannot reach a real system, such as a real payment provider.
+
+The [user guide](docs/guide.md) explains how to build unblame, every command and result, and the limits. [CONFIG.md](crates/cli/CONFIG.md) has every rule of the config file.
+
 ## Status
 
-Pre-alpha. There is no release yet, and unblame cannot test your own services yet. Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).
+Version 0.1.0 finds the cause of a failure in your own HTTP services on one Linux machine. It is early work: expect changes. What it cannot do yet:
 
-What runs today is the whole idea on a small shop. Three updates go out at the same time, and one of them breaks the large orders. This command records the failure, then replays it with one update undone at a time:
+- It needs Linux, and a system that lets normal users make user namespaces.
+- It reads plain HTTP only, not HTTPS, and only between the services in the config file.
+- A service that sends nothing for 5 seconds counts as failed.
+- It undoes one change at a time, so it cannot name two changes that break things only together.
+- A recording holds everything the services send, and nothing is hidden yet. Record test traffic, not real customers.
+
+Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).
+
+## The demo
+
+The repository also has a demo that shows the whole idea on a small shop in one command. Three updates go out at the same time, and one of them breaks the large orders. It records the failure, then replays it with one update undone at a time:
 
 ```sh
 cargo run -p unblame-demo
@@ -32,8 +70,6 @@ With nothing undone, the same requests fail again (3 replays).
 The cause is payment v2.
 ```
 
-Every replay runs three times, each time against a fresh copy. If the replays with nothing undone do not match the recording, or the replays of a change do not agree, the result is "cannot tell" instead of a guess.
-
 The steps also run one by one. This keeps the recording, in the [recording file format](crates/record/FORMAT.md), finds the cause in it, and shows every order with payment back on its old version:
 
 ```sh
@@ -42,33 +78,7 @@ cargo run -p unblame-demo -- judge shop.unblame
 cargo run -p unblame-demo -- replay shop.unblame payment=v1
 ```
 
-A recording holds everything the services send each other, and nothing is hidden yet. Do not record real traffic.
-
-The `unblame` command for your own services is on its way. Today it reads a [config file](crates/cli/CONFIG.md) that lists your services, and `unblame check` shows that each one starts and stops:
-
-```sh
-cargo build -p unblame -p unblame-demo
-PATH="$PWD/target/debug:$PATH" unblame check --config crates/cli/demo.conf
-```
-
-`unblame record` starts your services with a recorder in front of each one, and saves their traffic in a new file until you press Enter or Ctrl-C. Or it runs a command that sends the requests, and stops when the command ends. The command finds the address in `UNBLAME_ENTRY`:
-
-```sh
-PATH="$PWD/target/debug:$PATH" unblame record --config crates/cli/demo.conf shop.unblame
-```
-
-A service that sends nothing for 5 seconds counts as failed in the recording, so very slow services do not work yet.
-
-`unblame judge` finds the change that caused the failures in a recording. It replays the recording against fresh copies of your services: first as they run now, then with the old version of one service at a time:
-
-```sh
-PATH="$PWD/target/debug:$PATH" unblame-demo record shop.unblame
-PATH="$PWD/target/debug:$PATH" unblame judge --config crates/cli/demo.conf shop.unblame
-```
-
-It exits with 0 when it names a cause, 3 when it finds none, and 1 on an error. `unblame --help` lists every option.
-
-The copies that `unblame check` and `unblame judge` start run in a network of their own, so a replay cannot reach a real system, such as a real payment provider. This needs a Linux system that lets normal users make user namespaces. [CONFIG.md](crates/cli/CONFIG.md#no-calls-to-other-machines) says how to check.
+The same shop works with the `unblame` command too. [`crates/cli/demo.conf`](crates/cli/demo.conf) is its config file.
 
 ## Contributing
 

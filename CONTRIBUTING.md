@@ -18,6 +18,8 @@ You need:
 
 - [rustup](https://rustup.rs). The `rust-toolchain.toml` file picks the stable toolchain with clippy and rustfmt, so you do not pick a version yourself. If rustup does not install it the first time you run cargo, run `rustup toolchain install` in the repository.
 - Linux. unblame is built for Linux first. Windows comes later. On Windows, use WSL 2.
+- A system that lets normal users make user namespaces. The tests start copies of services in a network of their own. `unshare --user --net true` prints nothing if it works. The [user guide](docs/guide.md#limits) says what to do if not.
+- python3. A test runs the example of the user guide, whose services are Python programs. Most Linux systems have it.
 
 Optional:
 
@@ -46,7 +48,7 @@ If uv is missing, `cargo xtask` skips its steps and says so. CI always runs them
 
 All commands use `--locked`, so `Cargo.lock` must be up to date. Commit it in the same pull request when it changes.
 
-The workspace turns on strict lints in `Cargo.toml`: `unsafe_code` is denied, missing docs and Clippy's pedantic lints warn, and `cargo xtask lint` turns warnings into errors.
+The workspace turns on strict lints in `Cargo.toml`: `unsafe_code` is denied everywhere but in one module, `crates/netns/src/sys.rs`, where every unsafe block says why it is correct. Missing docs and Clippy's pedantic lints warn, and `cargo xtask lint` turns warnings into errors.
 
 ### Supported versions
 
@@ -152,7 +154,7 @@ Dependabot pull requests skip the branch, issue and template rules. Their titles
 
 To save time, CI picks jobs from the files you changed (see `.github/filters.yml`):
 
-- A change to Rust code in `crates/` or `demo/` runs the tests with stable Rust and with the oldest supported version.
+- A change to Rust code in `crates/` or `demo/`, or to the user guide in `docs/`, runs the tests with stable Rust and with the oldest supported version. A test runs the guide's example, so the guide counts as code.
 - A change to the workflows or the build files runs every job.
 - The `lint` job always runs. The `pr-size` job runs on every pull request.
 
@@ -185,7 +187,7 @@ Work is grouped into [milestones](https://github.com/Diafyx/unblame/milestones),
 
 1. **bootstrap**: the repository rules, CI and tooling.
 2. **demo**: one command breaks a small shop, records the failure, replays it and names the change that caused it.
-3. **v0.1.0**: the first release. Its scope is agreed after the demo works.
+3. **v0.1.0**: the first release. unblame finds the cause of a failure in your own HTTP services on one Linux machine.
 
 Large pieces of work have an umbrella issue (label `umbrella`) with sub-issues.
 

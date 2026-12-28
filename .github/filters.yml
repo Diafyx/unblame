@@ -22,6 +22,8 @@ build:
 rust:
   - 'crates/**'
   - 'demo/**'
+  # A test in crates/cli runs the example of the user guide.
+  - 'docs/**'
 docs:
   - '**/*.md'
   - 'docs/**'

@@ -2,9 +2,7 @@
 
 ## Supported versions
 
-unblame has no release yet. Until 0.1.0 is out, fixes go to the `main` branch only.
-
-After that, only the latest release gets security fixes. A fix ships as a new patch release, for example 0.1.1 after 0.1.0. Older releases do not get fixes, so please upgrade.
+Only the latest release gets security fixes. A fix ships as a new patch release, for example 0.1.1 after 0.1.0. Older releases do not get fixes, so please upgrade.
 
 | Version              | Supported |
 | -------------------- | --------- |

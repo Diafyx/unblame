@@ -193,4 +193,25 @@ Large pieces of work have an umbrella issue (label `umbrella`) with sub-issues.
 
 ## Releases
 
-There is no release yet. The version lives in `Cargo.toml` (`[workspace.package]`), and unblame will follow [Semantic Versioning](https://semver.org). How a release is built and published will be described here before the first one.
+The version lives in one place, `[workspace.package]` in `Cargo.toml`, and every crate uses it. unblame follows [Semantic Versioning](https://semver.org). Before 1.0, a release with a new feature or a breaking change raises the minor version (0.1.0 to 0.2.0), and a release with only fixes raises the patch version (0.1.0 to 0.1.1).
+
+A release is the program for x86_64 Linux, built by the [release workflow](.github/workflows/release.yml) and published on the [releases page](https://github.com/Diafyx/unblame/releases). Only a maintainer can publish one:
+
+1. Merge every issue in the version's milestone.
+2. Merge a pull request that sets the version in `Cargo.toml` and `Cargo.lock`, and adds its section to [`CHANGELOG.md`](CHANGELOG.md) with the day of the release. That section becomes the release notes.
+3. Check that CI is green on that commit of `main`. To try the release build there, run the Release workflow by hand from the Actions tab. A manual run builds everything and publishes nothing.
+4. Tag that commit with a signed tag, `v` plus the exact version, and push the tag:
+
+   ```sh
+   git switch main
+   git pull --ff-only
+   git tag -s v0.1.0 -m "v0.1.0"
+   git push origin v0.1.0
+   ```
+
+5. The workflow checks that the tag matches the version in `Cargo.toml`, and stops if not. It builds the archive and its checksum, then waits. A maintainer approves the `release` environment in the run, and the workflow publishes the release with a signed build attestation.
+6. Download the release on a clean Ubuntu 24.04 machine, check the checksum and the attestation, and run the guide's example with it. Then close the milestone.
+
+Never move or reuse a published tag. A fix is a new patch release.
+
+`cargo xtask dist` builds the same files on any x86_64 Linux machine, in `target/dist`. With `RELEASE_TAG=v0.1.0` set, it checks the tag first, as the workflow does.

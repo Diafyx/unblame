@@ -3,6 +3,7 @@
 //! `cargo xtask check` runs every check a pull request needs. CI calls the
 //! same commands, so local runs and CI cannot drift apart.
 
+mod dist;
 mod filters;
 mod hygiene;
 mod select;
@@ -84,6 +85,11 @@ const OTHERS: &[Task] = &[
         name: "msrv",
         about: "Run the tests with the oldest supported Rust",
         run: msrv,
+    },
+    Task {
+        name: "dist",
+        about: "Build the release files for x86_64 Linux in target/dist",
+        run: dist::run,
     },
     Task {
         name: "pr-size",

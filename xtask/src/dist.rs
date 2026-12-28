@@ -120,7 +120,32 @@ fn release_notes(changelog: &str, version: &str) -> Result<String, String> {
         .lines()
         .filter(|line| !(line.starts_with('[') && line.contains("]: ")))
         .collect();
-    Ok(format!("{}\n", notes.join("\n").trim_end()))
+    let notes = full_links(notes.join("\n").trim_end(), version);
+    Ok(format!("{notes}\n"))
+}
+
+/// Turns a link to a file of the repository, such as `](docs/guide.md)`,
+/// into a link to that file at the tag of the release. On the releases page
+/// a relative link would point below the page of the release, where there
+/// is no such file. Full links and links within the page stay as they are.
+fn full_links(notes: &str, version: &str) -> String {
+    let mut out = String::with_capacity(notes.len());
+    let mut rest = notes;
+    while let Some(at) = rest.find("](") {
+        let (before, link) = rest.split_at(at + 2);
+        out.push_str(before);
+        let full = ["http://", "https://", "mailto:", "#", "/"]
+            .iter()
+            .any(|start| link.starts_with(start));
+        if !full && !link.starts_with(')') {
+            out.push_str("https://github.com/Diafyx/unblame/blob/v");
+            out.push_str(version);
+            out.push('/');
+        }
+        rest = link;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Where cargo puts what it builds: `CARGO_TARGET_DIR`, or `target`.
@@ -281,5 +306,21 @@ version = "9.9.9"
         // `## [0.1.0]` must not match the section of 0.1.0-rc.1 or 0.1.01.
         let close = "## [0.1.01] - 2027-01-01\n\n- Wrong.\n";
         assert!(release_notes(close, "0.1.0").is_err());
+    }
+
+    #[test]
+    fn links_to_files_point_to_the_tag() {
+        let changelog = "\
+## [0.1.0] - 2027-01-01
+
+- A [guide](docs/guide.md) and [`CONFIG.md`](crates/cli/CONFIG.md) (#38).
+- [Keep a Changelog](https://keepachangelog.com/), [below](#limits), [root](/LICENSE).
+";
+        assert_eq!(
+            release_notes(changelog, "0.1.0").unwrap(),
+            "- A [guide](https://github.com/Diafyx/unblame/blob/v0.1.0/docs/guide.md) \
+             and [`CONFIG.md`](https://github.com/Diafyx/unblame/blob/v0.1.0/crates/cli/CONFIG.md) (#38).\n\
+             - [Keep a Changelog](https://keepachangelog.com/), [below](#limits), [root](/LICENSE).\n"
+        );
     }
 }

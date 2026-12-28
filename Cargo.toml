@@ -4,7 +4,7 @@ members = ["crates/*", "demo", "xtask"]
 
 # Shared by every crate. This is the only place the version is set.
 [workspace.package]
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 # The oldest Rust that can build unblame. Raise it only when we need to.
 rust-version = "1.100"

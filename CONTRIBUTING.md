@@ -187,7 +187,8 @@ Work is grouped into [milestones](https://github.com/Diafyx/unblame/milestones),
 
 1. **bootstrap**: the repository rules, CI and tooling.
 2. **demo**: one command breaks a small shop, records the failure, replays it and names the change that caused it.
-3. **v0.1.0**: the first release. unblame finds the cause of a failure in your own HTTP services on one Linux machine.
+. **v0.1.1**: a fix for output that is closed early.
+5. **v0.2.0**: work with more real services: services that do not speak HTTP, bodies up to 16 MiB, a `timeout` setting for slow services, and a cap on the memory that recording takes.
 
 Large pieces of work have an umbrella issue (label `umbrella`) with sub-issues.
 

@@ -57,6 +57,9 @@ Exit codes:
   2   A wrong command line
   3   judge found no cause
 
+New to unblame? Start with the user guide:
+https://github.com/Diafyx/unblame/blob/main/docs/guide.md
+
 The config file is explained at
 https://github.com/Diafyx/unblame/blob/main/crates/cli/CONFIG.md";
 
@@ -232,6 +235,19 @@ mod tests {
         );
         for code in ["0 ", "1 ", "2 ", "3 "] {
             assert!(HELP.contains(&format!("  {code}")), "{code}");
+        }
+    }
+
+    #[test]
+    fn the_help_points_to_the_guide_and_the_config_reference() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+        for path in ["docs/guide.md", "crates/cli/CONFIG.md"] {
+            let link = format!("https://github.com/Diafyx/unblame/blob/main/{path}");
+            assert!(HELP.contains(&link), "{link}");
+            assert!(
+                std::path::Path::new(root).join(path).is_file(),
+                "{path} is gone"
+            );
         }
     }
 }

@@ -48,10 +48,7 @@ pub fn run(path: &Path) -> Result<(), String> {
         );
         return Ok(());
     }
-    println!(
-        "Starting the old version of {}, and the new version of the rest:",
-        list(&changes)
-    );
+    println!("{}", old_round(&changes, config.services.len()));
     round(&config, copy::old_versions, &guard)
         .map_err(|error| format!("with the old versions, {error}"))?;
     println!(
@@ -101,6 +98,19 @@ fn count(n: usize, thing: &str) -> String {
     }
 }
 
+/// The line before the round with the old versions. It names the rest only
+/// if some services have no `old` command.
+fn old_round(changes: &[&str], services: usize) -> String {
+    if changes.len() == services {
+        "Starting the old version of every service:".to_owned()
+    } else {
+        format!(
+            "Starting the old version of {}, and the new version of the rest:",
+            list(changes)
+        )
+    }
+}
+
 /// Joins names like "a, b and c".
 fn list(names: &[&str]) -> String {
     match names {
@@ -122,5 +132,17 @@ mod tests {
         assert_eq!(list(&["a", "b", "c"]), "a, b and c");
         assert_eq!(count(1, "change"), "1 change");
         assert_eq!(count(3, "change"), "3 changes");
+    }
+
+    #[test]
+    fn the_rest_is_named_only_if_there_is_a_rest() {
+        assert_eq!(
+            old_round(&["a", "b"], 2),
+            "Starting the old version of every service:"
+        );
+        assert_eq!(
+            old_round(&["a"], 2),
+            "Starting the old version of a, and the new version of the rest:"
+        );
     }
 }

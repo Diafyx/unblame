@@ -208,6 +208,43 @@ fn the_number_of_replays_can_be_set() {
     test.assert_clean();
 }
 
+/// A pipe that nobody reads. Its reading end is closed before unblame
+/// starts, so every write to it fails with "broken pipe", as after
+/// `unblame judge shop.unblame | head -1`.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
+
+#[test]
+fn judge_goes_on_when_nobody_reads_its_output() {
+    let test = Test::new("closed");
+    let recording = test.record();
+    let config = test.config("demo.conf", &demo_conf());
+    let args = ["judge", "-c", &config, "--replays", "1", recording];
+
+    let mut command = test.command(Path::new(UNBLAME), &args);
+    let run = Run(command.stdout(closed_pipe()).output().unwrap());
+    assert_eq!(run.0.status.code(), Some(0), "{}", run.stderr());
+    let stderr = run.stderr();
+    assert!(
+        stderr.ends_with("Copy 4: the old version of shop\n"),
+        "{stderr}"
+    );
+    test.assert_clean();
+
+    let mut command = test.command(Path::new(UNBLAME), &args);
+    let run = Run(command.stderr(closed_pipe()).output().unwrap());
+    assert_eq!(run.0.status.code(), Some(0));
+    assert!(
+        run.stdout().ends_with("The cause is payment.\n"),
+        "{}",
+        run.stdout()
+    );
+    test.assert_clean();
+}
+
 #[test]
 fn nothing_is_tested_if_the_first_replay_does_not_match_the_recording() {
     let test = Test::new("mismatch");

@@ -4,6 +4,7 @@
 use crate::config::{self, Config};
 use crate::copy::{self, Copy, Pick};
 use crate::guard::Guard;
+use crate::say;
 use std::fs;
 use std::path::Path;
 
@@ -33,29 +34,29 @@ pub fn run(path: &Path) -> Result<(), String> {
     let guard = Guard::start().map_err(|error| {
         format!("could not start the guard, which stops the services if unblame is killed: {error}")
     })?;
-    println!(
+    say(format_args!(
         "Read {}: {}, customers call {}.",
         path.display(),
         count(config.services.len(), "service"),
         config.entry
-    );
-    println!("Starting the new version of every service:");
+    ));
+    say("Starting the new version of every service:");
     round(&config, copy::new_versions, &guard)?;
     let changes = config.changes();
     if changes.is_empty() {
-        println!(
-            "Every service starts and stops. No service has an `old` command, so there is no change to test yet."
+        say(
+            "Every service starts and stops. No service has an `old` command, so there is no change to test yet.",
         );
         return Ok(());
     }
-    println!("{}", old_round(&changes, config.services.len()));
+    say(old_round(&changes, config.services.len()));
     round(&config, copy::old_versions, &guard)
         .map_err(|error| format!("with the old versions, {error}"))?;
-    println!(
+    say(format_args!(
         "Every service starts and stops. {} can be tested: {}.",
         count(changes.len(), "change"),
         list(&changes)
-    );
+    ));
     Ok(())
 }
 
@@ -73,10 +74,10 @@ fn round(config: &Config, pick: Pick, guard: &Guard) -> Result<(), String> {
         } else {
             ""
         };
-        println!(
+        say(format_args!(
             "  {name:width$}  ready at {address} after {:.1} s{entry}",
             took.as_secs_f64()
-        );
+        ));
     })
     .map_err(|error| error.to_string())?;
     let ended = copy.stop();
@@ -86,7 +87,7 @@ fn round(config: &Config, pick: Pick, guard: &Guard) -> Result<(), String> {
             copy::show_output(&output)
         ));
     }
-    println!("  Stopped them again.");
+    say("  Stopped them again.");
     Ok(())
 }
 

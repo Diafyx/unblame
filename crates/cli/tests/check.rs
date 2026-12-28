@@ -437,6 +437,42 @@ fn help_version_and_a_wrong_command_line() {
     test.assert_clean();
 }
 
+/// A pipe that nobody reads. Its reading end is closed before unblame
+/// starts, so every write to it fails with "broken pipe", as after
+/// `unblame check | head -1`.
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Stdio::from(writer)
+}
+
+#[test]
+fn a_closed_output_is_no_crash() {
+    let test = Test::new("closed");
+    let with_closed_stdout =
+        |args: &[&str]| Run(test.command(args).stdout(closed_pipe()).output().unwrap());
+    let with_closed_stderr =
+        |args: &[&str]| Run(test.command(args).stderr(closed_pipe()).output().unwrap());
+    for args in [&["--help"][..], &["--version"]] {
+        let run = with_closed_stdout(args);
+        assert_eq!(run.code(), Some(0), "{args:?}: {}", run.stderr());
+        assert_eq!(run.stderr(), "", "{args:?}");
+    }
+    test.config("entry = a\n[a]\nnew = READY\nold = READY\naddress = printed\n");
+    let run = with_closed_stdout(&["check"]);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert_eq!(run.stderr(), "");
+    test.assert_clean();
+
+    // Without the fix, a panic here would end unblame with 101.
+    assert_eq!(with_closed_stderr(&["blame"]).code(), Some(2));
+    test.config("entry = a\n[a]\nnew = ./a --port 8080\n");
+    let run = with_closed_stderr(&["check"]);
+    assert_eq!(run.code(), Some(1));
+    assert_eq!(run.stdout(), "");
+    test.assert_clean();
+}
+
 #[test]
 fn a_mistake_in_the_file_names_the_file_and_the_line() {
     let test = Test::new("mistake");

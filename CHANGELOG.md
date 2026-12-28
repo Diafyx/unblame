@@ -6,6 +6,12 @@ This file changes only when a release is prepared. Each section becomes the note
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
+### Fixed
+
+- unblame no longer stops with a panic, "Broken pipe", when its output goes into a program that stops reading early, such as `unblame check | head -1`. It goes on without printing, stops every service it started, and exits with its usual code (#45).
+
 ## [0.1.0] - 2026-12-28
 
 The first release. unblame finds which change broke your own HTTP services on one Linux machine, and proves it by replaying recorded traffic with that change undone.
@@ -34,5 +40,6 @@ The first release. unblame finds which change broke your own HTTP services on on
 - A recording holds everything the services send each other, and nothing is hidden. Record only test traffic.
 - The program on the releases page runs on x86_64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04.
 
-[Unreleased]: https://github.com/Diafyx/unblame/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Diafyx/unblame/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Diafyx/unblame/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Diafyx/unblame/releases/tag/v0.1.0

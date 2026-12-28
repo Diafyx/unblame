@@ -282,7 +282,7 @@ A command is split at spaces. Quotes keep spaces in an argument. There is no she
 
 ## Limits
 
-What unblame v0.1.0 can and cannot do:
+What unblame 0.1 can and cannot do:
 
 - **Linux, one machine.** All services run on the machine where unblame runs.
 - **Plain HTTP.** unblame records and replays HTTP between the services in the config file. It cannot read HTTPS. Other traffic, such as calls to a database, is not recorded, and a copy must have what it needs to start, for example with `files`.

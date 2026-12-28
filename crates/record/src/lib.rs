@@ -50,7 +50,7 @@ mod format;
 mod recorder;
 
 pub use format::{LoadError, Problem, VERSION, load};
-pub use recorder::Recorder;
+pub use recorder::{MAX_MEMORY, Recorder};
 
 use std::io;
 use unblame_http::{Request, Response};

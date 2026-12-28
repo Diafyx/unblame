@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
-use unblame_http::{Request, Response};
+use unblame_http::{Hold, Request, Response};
 
 const UNBLAME: &str = env!("CARGO_BIN_EXE_unblame");
 const MARK: &str = "UNBLAME_TEST_MARK";
@@ -207,7 +207,8 @@ fn customer() {
         // A customer that waits longer than any timeout in these tests, as
         // the customers of a slow service must.
         let request = Request::new("GET", path);
-        unblame_http::send_with_timeout(entry, &request, Duration::from_secs(60)).unwrap();
+        let long = Duration::from_secs(60);
+        unblame_http::send_with(entry, &request, long, &mut Hold::default()).unwrap();
     }
 }
 

@@ -52,7 +52,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
-use unblame_http::{Request, Response};
+use unblame_http::{Hold, Request, Response};
 use unblame_record::Exchange;
 
 /// The reply to a request, or why there was none.
@@ -155,8 +155,13 @@ pub fn replay_with_timeout(
     let answers = exchanges.into_iter().map(|exchange| Answer {
         request: exchange.request.clone(),
         recorded: exchange.reply.clone(),
-        replayed: unblame_http::send_with_timeout(address, &exchange.request, timeout)
-            .map_err(|error| unblame_record::reason(&error)),
+        replayed: unblame_http::send_with(
+            address,
+            &exchange.request,
+            timeout,
+            &mut Hold::default(),
+        )
+        .map_err(|error| unblame_record::reason(&error)),
     });
     Ok(answers.collect())
 }

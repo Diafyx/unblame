@@ -277,6 +277,7 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
         }
         stopped
     };
+    let refused = recording.recorder().refused();
     // Finished before the services stop, so that a request cut off by the
     // stop is not recorded as a failure.
     let recorded = recording.finish()?;
@@ -292,6 +293,9 @@ fn record(args: &Args, group: i32) -> Result<(), String> {
             "Note: `{name}` stopped by itself during the recording ({status}). Requests to it after that failed.{}",
             copy::show_output(&output)
         ));
+    }
+    if refused > 0 {
+        say(over_memory(refused));
     }
     summary(&args.recording, recorded, &config.entry, config.timeout)
 }
@@ -390,6 +394,15 @@ pub fn too_slow(what: &str, timeout: Duration) -> String {
     format!(
         "{what} got no reply, because a service sent nothing for {}. If a service is only slow, raise `timeout` in the config file.",
         plural(seconds, "second")
+    )
+}
+
+/// Says what happened to the messages that did not fit in memory.
+fn over_memory(refused: u64) -> String {
+    format!(
+        "Note: {} did not fit in the {} GiB that unblame keeps for the messages under way. A request that did not fit got 503 and is not in the recording. A reply that did not fit is recorded as no reply.",
+        plural(usize::try_from(refused).unwrap_or(usize::MAX), "message"),
+        unblame_record::MAX_MEMORY >> 30
     )
 }
 
@@ -546,6 +559,8 @@ mod tests {
             failures("shop", 6, 6),
             "6 of the 6 requests to shop failed."
         );
+        assert!(over_memory(1).starts_with("Note: 1 message did not fit in the 1 GiB "));
+        assert!(over_memory(2).starts_with("Note: 2 messages did not fit"));
     }
 
     #[test]

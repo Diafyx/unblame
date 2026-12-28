@@ -18,8 +18,10 @@
 //! - A server that answers each connection on its own thread: [`serve`].
 //! - A client that sends one request and waits for the reply: [`send`].
 //!
-//! Both wait at most [`TIMEOUT`] for each read or write.
-//! [`serve_with_timeout`] and [`send_with_timeout`] take another time.
+//! Both wait at most [`TIMEOUT`] for each read or write. [`serve_with`]
+//! takes [`Settings`] instead: another time, and a [`Budget`] that limits
+//! the memory of all connections together. [`send_with`] takes another time,
+//! and the [`Hold`] that its reply counts in.
 //!
 //! Every connection carries one request and one response, and then closes.
 //! There is no TLS and no keep-alive.
@@ -56,12 +58,12 @@
 //! ```
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The longest line, with its line ending, in bytes.
 pub const MAX_LINE: usize = 8 * 1024;
@@ -71,7 +73,7 @@ pub const MAX_HEADERS: usize = 100;
 
 /// The largest body, in bytes: 16 MiB. A message is held in memory in full,
 /// so a connection can need this much for the request and again for the
-/// reply.
+/// reply. A [`Budget`] limits the memory of many connections together.
 pub const MAX_BODY: usize = 16 * 1024 * 1024;
 
 /// How long one read or one write on a connection may wait, unless another
@@ -85,7 +87,8 @@ pub const MAX_CONNECTIONS: usize = 256;
 /// The most interim responses, such as `100 Continue`, before the real one.
 const MAX_INTERIM: usize = 100;
 
-/// The room set aside for a body before its bytes arrive.
+/// The room set aside for a body before its bytes arrive. A body up to this
+/// size is also written in one piece with its headers.
 const FIRST_READ: usize = 64 * 1024;
 
 /// Header names and values, in order.
@@ -197,6 +200,202 @@ impl Response {
     }
 }
 
+/// Memory for messages, shared by many connections.
+///
+/// Bodies and header lines are counted while they are read, before memory is
+/// set aside for them. So a sender cannot get around the limit with a chunked
+/// body, or a body that ends when the connection closes. What one connection
+/// counted goes back to the budget when its [`Hold`] is dropped. Clones share
+/// one budget.
+///
+/// ```
+/// use unblame_http::Budget;
+///
+/// let budget = Budget::new(1024);
+/// let hold = budget.hold();
+/// assert_eq!((budget.limit(), budget.held(), hold.bytes()), (1024, 0, 0));
+/// ```
+#[derive(Debug, Clone)]
+pub struct Budget {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    limit: usize,
+    held: AtomicUsize,
+    refused: AtomicU64,
+}
+
+impl Budget {
+    /// A budget of `limit` bytes.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                limit,
+                held: AtomicUsize::new(0),
+                refused: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// The most bytes that all holds may count together.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.shared.limit
+    }
+
+    /// How many bytes all holds count now.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.shared.held.load(Ordering::SeqCst)
+    }
+
+    /// How many messages did not fit so far.
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        self.shared.refused.load(Ordering::SeqCst)
+    }
+
+    /// A new hold on this budget, which counts nothing yet.
+    #[must_use]
+    pub fn hold(&self) -> Hold {
+        Hold {
+            budget: Some(self.clone()),
+            bytes: 0,
+        }
+    }
+}
+
+/// The part of a [`Budget`] that one connection counts. All of it goes back
+/// to the budget when the hold is dropped.
+#[derive(Debug)]
+pub struct Hold {
+    /// `None` when there is no limit.
+    budget: Option<Budget>,
+    bytes: usize,
+}
+
+/// A hold on no budget: it counts, but nothing is ever refused.
+impl Default for Hold {
+    fn default() -> Self {
+        Self {
+            budget: None,
+            bytes: 0,
+        }
+    }
+}
+
+impl Hold {
+    /// How many bytes this hold counts.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Counts `bytes` more. If they do not fit in the budget, counts nothing
+    /// and returns an error of kind [`io::ErrorKind::OutOfMemory`].
+    fn take(&mut self, bytes: usize) -> io::Result<()> {
+        if let Some(budget) = &self.budget {
+            let shared = &budget.shared;
+            let fits = shared
+                .held
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |held| {
+                    held.checked_add(bytes)
+                        .filter(|total| *total <= shared.limit)
+                });
+            if fits.is_err() {
+                shared.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(over_budget(shared.limit));
+            }
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    /// Gives back all but the first `bytes`.
+    fn keep(&mut self, bytes: usize) {
+        if let Some(budget) = &self.budget {
+            budget
+                .shared
+                .held
+                .fetch_sub(self.bytes - bytes, Ordering::SeqCst);
+        }
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.keep(0);
+    }
+}
+
+/// How [`serve_with`] handles each connection: how long each read or write
+/// may wait, and the [`Budget`], if any, that the messages of all
+/// connections share.
+///
+/// ```
+/// use std::time::Duration;
+/// use unblame_http::{Budget, Settings};
+///
+/// let settings = Settings::new()
+///     .with_timeout(Duration::from_secs(30))
+///     .with_budget(&Budget::new(1024 * 1024 * 1024));
+/// assert_eq!(settings.timeout(), Duration::from_secs(30));
+/// ```
+#[derive(Debug, Clone)]
+pub struct Settings {
+    timeout: Duration,
+    budget: Option<Budget>,
+}
+
+impl Settings {
+    /// What [`serve`] uses: [`TIMEOUT`] for each read or write, and no limit
+    /// on memory.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            timeout: TIMEOUT,
+            budget: None,
+        }
+    }
+
+    /// Each read or write on a connection may wait for `timeout`.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The messages of all connections together may count at most what
+    /// `budget` allows. Servers given the same budget share it.
+    #[must_use]
+    pub fn with_budget(mut self, budget: &Budget) -> Self {
+        self.budget = Some(budget.clone());
+        self
+    }
+
+    /// How long each read or write may wait.
+    #[must_use]
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// The budget that the connections share, if there is one.
+    #[must_use]
+    pub fn budget(&self) -> Option<&Budget> {
+        self.budget.as_ref()
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Answers requests until accepting a connection fails. Each connection gets
 /// its own thread, up to [`MAX_CONNECTIONS`] at a time.
 ///
@@ -212,38 +411,41 @@ pub fn serve<H>(listener: &TcpListener, handler: H) -> io::Result<()>
 where
     H: Fn(Request) -> Response + Send + Sync + 'static,
 {
-    serve_with_timeout(listener, TIMEOUT, handler)
+    let handler = move |request, _: &mut Hold| handler(request);
+    serve_with(listener, &Settings::new(), handler)
 }
 
-/// Like [`serve`], but each read or write on a connection may wait for
-/// `timeout` instead of [`TIMEOUT`].
+/// Like [`serve`], but with other [`Settings`].
+///
+/// With a budget, a request that does not fit gets `503 Service
+/// Unavailable`, with a reason that names the limit, and the handler never
+/// sees it. The handler gets the hold of its connection, so that a reply it
+/// reads with [`send_with`] counts too. The hold is given back once the
+/// response is written.
 ///
 /// # Errors
 ///
 /// The same as for [`serve`].
-pub fn serve_with_timeout<H>(
-    listener: &TcpListener,
-    timeout: Duration,
-    handler: H,
-) -> io::Result<()>
+pub fn serve_with<H>(listener: &TcpListener, settings: &Settings, handler: H) -> io::Result<()>
 where
-    H: Fn(Request) -> Response + Send + Sync + 'static,
+    H: Fn(Request, &mut Hold) -> Response + Send + Sync + 'static,
 {
-    serve_up_to(listener, handler, MAX_CONNECTIONS, timeout)
+    serve_up_to(listener, settings, handler, MAX_CONNECTIONS)
 }
 
 fn serve_up_to<H>(
     listener: &TcpListener,
+    settings: &Settings,
     handler: H,
     limit: usize,
-    timeout: Duration,
 ) -> io::Result<()>
 where
-    H: Fn(Request) -> Response + Send + Sync + 'static,
+    H: Fn(Request, &mut Hold) -> Response + Send + Sync + 'static,
 {
     // Arc lets many threads share one handler and one counter.
     let handler = Arc::new(handler);
     let open = Arc::new(AtomicUsize::new(0));
+    let timeout = settings.timeout;
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(stream) => stream,
@@ -259,6 +461,10 @@ where
             continue;
         }
         let handler = Arc::clone(&handler);
+        let hold = settings
+            .budget
+            .as_ref()
+            .map_or_else(Hold::default, Budget::hold);
         // If the thread cannot start, the closure is dropped with the slot
         // and the stream, so only this connection is lost.
         let _ = thread::Builder::new()
@@ -266,7 +472,7 @@ where
             .spawn(move || {
                 let _slot = slot;
                 // An error only means this caller is gone.
-                let _ = answer(stream, &*handler, timeout);
+                let _ = answer(&stream, hold, &*handler, timeout);
             });
     }
     Ok(())
@@ -314,19 +520,28 @@ fn refuse(mut stream: TcpStream, timeout: Duration) -> io::Result<()> {
 }
 
 fn answer(
-    mut stream: TcpStream,
-    handler: &(dyn Fn(Request) -> Response + Sync),
+    mut stream: &TcpStream,
+    mut hold: Hold,
+    handler: &(dyn Fn(Request, &mut Hold) -> Response + Sync),
     timeout: Duration,
 ) -> io::Result<()> {
-    set_timeouts(&stream, timeout)?;
-    let (method, response) = match read_request(&mut BufReader::new(&stream)) {
+    set_timeouts(stream, timeout)?;
+    let mut reader = BufReader::new(stream);
+    let (method, response) = match read_request_in(&mut reader, &mut hold) {
         Ok(request) => (
             request.method.clone(),
-            panic::catch_unwind(AssertUnwindSafe(|| handler(request)))
+            panic::catch_unwind(AssertUnwindSafe(|| handler(request, &mut hold)))
                 .unwrap_or_else(|_| Response::new(500, "the server failed to answer")),
         ),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             ("GET".to_owned(), Response::new(400, error.to_string()))
+        }
+        Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+            // What this request holds is of no use any more.
+            drop(hold);
+            let response = Response::new(503, error.to_string());
+            write_response(&mut stream, &response, "GET")?;
+            return drain(stream, reader, timeout);
         }
         Err(error) => return Err(error),
     };
@@ -342,6 +557,20 @@ fn answer(
     }
 }
 
+/// Reads the rest of a request that was refused before it was read in full,
+/// and throws it away, so that the caller gets the reply. Closing a
+/// connection with bytes still unread resets it, and then the caller may
+/// never see the reply. Stops after `timeout`, or after twice [`MAX_BODY`]
+/// to leave room for the sizes of chunks.
+fn drain(stream: &TcpStream, reader: impl Read, timeout: Duration) -> io::Result<()> {
+    stream.shutdown(Shutdown::Write)?;
+    let deadline = Instant::now() + timeout;
+    let mut rest = reader.take(2 * MAX_BODY as u64);
+    let mut buffer = [0; 8 * 1024];
+    while Instant::now() < deadline && rest.read(&mut buffer)? > 0 {}
+    Ok(())
+}
+
 /// Sends one request and waits for the reply. Adds a `host` header with the
 /// address if the request has none.
 ///
@@ -353,19 +582,26 @@ fn answer(
 /// step, the error is of kind [`io::ErrorKind::TimedOut`], and says which
 /// step and how long it waited.
 pub fn send(address: SocketAddr, request: &Request) -> io::Result<Response> {
-    send_with_timeout(address, request, TIMEOUT)
+    send_with(address, request, TIMEOUT, &mut Hold::default())
 }
 
 /// Like [`send`], but each step may wait for `timeout` instead of
-/// [`TIMEOUT`].
+/// [`TIMEOUT`], and the reply is counted in `hold` while it is read.
+///
+/// A handler of [`serve_with`] passes the hold of its connection, so that the
+/// reply counts until it is written. Any other caller can pass
+/// `&mut Hold::default()`, which has no limit.
 ///
 /// # Errors
 ///
-/// The same as for [`send`].
-pub fn send_with_timeout(
+/// The same as for [`send`], and an error of kind
+/// [`io::ErrorKind::OutOfMemory`], with a reason that names the limit, if the
+/// reply does not fit in the budget of `hold`.
+pub fn send_with(
     address: SocketAddr,
     request: &Request,
     timeout: Duration,
+    hold: &mut Hold,
 ) -> io::Result<Response> {
     let waited = |error, what| late(error, what, timeout);
     let mut stream = TcpStream::connect_timeout(&address, timeout)
@@ -378,7 +614,7 @@ pub fn send_with_timeout(
         write_request(&mut stream, &request)
     };
     written.map_err(|error| waited(error, "took in no data for"))?;
-    read_response(&mut BufReader::new(&stream), &request.method)
+    read_response_in(&mut BufReader::new(&stream), &request.method, hold)
         .map_err(|error| waited(error, "sent nothing for"))
 }
 
@@ -416,7 +652,13 @@ fn late(error: io::Error, what: &str, timeout: Duration) -> io::Error {
 /// malformed or over a limit, [`io::ErrorKind::UnexpectedEof`] if it ends too
 /// early, and any error from the reader.
 pub fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
+    read_request_in(reader, &mut Hold::default())
+}
+
+/// Reads one request, and counts it in `hold`.
+fn read_request_in(reader: &mut impl BufRead, hold: &mut Hold) -> io::Result<Request> {
     let line = read_line(reader)?;
+    hold.take(line.len())?;
     let mut parts = line.split(' ');
     let (Some(method), Some(path), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -426,10 +668,10 @@ pub fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     if !is_token(method) || !is_target(path) || !is_version(version) {
         return Err(bad("the request line is not `METHOD PATH HTTP/1.1`"));
     }
-    let mut headers = read_headers(reader)?;
+    let mut headers = read_headers(reader, hold)?;
     let body = match framing(&headers, version)? {
-        Framing::Length(length) => read_body(reader, length)?,
-        Framing::Chunked => read_chunks(reader)?,
+        Framing::Length(length) => read_body(reader, length, hold)?,
+        Framing::Chunked => read_chunks(reader, hold)?,
         Framing::Unstated => Vec::new(),
     };
     headers.retain(|(name, _)| !(is_for_connection(name) || is_length(name)));
@@ -458,11 +700,22 @@ pub fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
 /// [`io::ErrorKind::UnexpectedEof`] if it ends too early, and any error from
 /// the reader.
 pub fn read_response(reader: &mut impl BufRead, method: &str) -> io::Result<Response> {
+    read_response_in(reader, method, &mut Hold::default())
+}
+
+/// Reads the response to a request with this method, and counts it in `hold`.
+fn read_response_in(
+    reader: &mut impl BufRead,
+    method: &str,
+    hold: &mut Hold,
+) -> io::Result<Response> {
+    let before = hold.bytes();
     for _ in 0..=MAX_INTERIM {
-        let response = read_any_response(reader, method)?;
+        let response = read_any_response(reader, method, hold)?;
         match response.status {
             101 => return Err(bad("the server switched to another protocol")),
-            100..200 => {}
+            // An interim response is dropped, so what it held goes back.
+            100..200 => hold.keep(before),
             _ => return Ok(response),
         }
     }
@@ -470,8 +723,13 @@ pub fn read_response(reader: &mut impl BufRead, method: &str) -> io::Result<Resp
 }
 
 /// Reads one response, which may be an interim one.
-fn read_any_response(reader: &mut impl BufRead, method: &str) -> io::Result<Response> {
+fn read_any_response(
+    reader: &mut impl BufRead,
+    method: &str,
+    hold: &mut Hold,
+) -> io::Result<Response> {
     let line = read_line(reader)?;
+    hold.take(line.len())?;
     // The reason phrase after the code may hold spaces, or be missing.
     let mut parts = line.splitn(3, ' ');
     let (Some(version), Some(code)) = (parts.next(), parts.next()) else {
@@ -481,7 +739,7 @@ fn read_any_response(reader: &mut impl BufRead, method: &str) -> io::Result<Resp
     let Some(status) = status else {
         return Err(bad("the status line is not `HTTP/1.1 CODE REASON`"));
     };
-    let mut headers = read_headers(reader)?;
+    let mut headers = read_headers(reader, hold)?;
     let framing = framing(&headers, version)?;
     let has_body = has_body(method, status);
     if has_body && is_event_stream(&headers) {
@@ -491,9 +749,9 @@ fn read_any_response(reader: &mut impl BufRead, method: &str) -> io::Result<Resp
     }
     let body = match framing {
         _ if !has_body => Vec::new(),
-        Framing::Length(length) => read_body(reader, length)?,
-        Framing::Chunked => read_chunks(reader)?,
-        Framing::Unstated => read_to_close(reader)?,
+        Framing::Length(length) => read_body(reader, length, hold)?,
+        Framing::Chunked => read_chunks(reader, hold)?,
+        Framing::Unstated => read_to_close(reader, hold)?,
     };
     headers.retain(|(name, _)| !(is_for_connection(name) || has_body && is_length(name)));
     Ok(Response {
@@ -635,11 +893,13 @@ fn is_length(name: &str) -> bool {
     name.eq_ignore_ascii_case("content-length")
 }
 
-/// Reads the header lines up to the empty line that ends them.
-fn read_headers(reader: &mut impl BufRead) -> io::Result<Headers> {
+/// Reads the header lines up to the empty line that ends them, and counts
+/// them in `hold`.
+fn read_headers(reader: &mut impl BufRead, hold: &mut Hold) -> io::Result<Headers> {
     let mut headers = Vec::new();
     for _ in 0..=MAX_HEADERS {
         let line = read_line(reader)?;
+        hold.take(line.len())?;
         if line.is_empty() {
             return Ok(headers);
         }
@@ -692,33 +952,68 @@ fn parse_status(code: &str) -> Option<u16> {
     code.parse().ok().filter(|status| *status >= 100)
 }
 
-/// Reads a body of a known size. Memory grows with the bytes that arrive, not
-/// with the size that the sender states, so a sender that states 16 MiB and
-/// sends nothing holds no more than a small buffer.
-fn read_body(reader: &mut impl BufRead, length: usize) -> io::Result<Vec<u8>> {
+/// Reads a body of a known size, and counts it in `hold`.
+fn read_body(reader: &mut impl BufRead, length: usize, hold: &mut Hold) -> io::Result<Vec<u8>> {
     if length > MAX_BODY {
         return Err(too_large());
     }
     let mut body = Vec::new();
-    while body.len() < length {
-        // Twice the room each time, but never more than `length` in all.
-        let start = body.len();
-        let step = (length - start).min(start.max(FIRST_READ));
-        body.reserve_exact(step);
-        body.resize(start + step, 0);
-        reader.read_exact(&mut body[start..]).map_err(|error| {
-            if error.kind() == io::ErrorKind::UnexpectedEof {
-                cut_off()
-            } else {
-                error
-            }
-        })?;
-    }
+    read_into(reader, &mut body, length, length, hold)?;
     Ok(body)
 }
 
-/// Reads a chunked body and puts the pieces together. Each piece is a line
-/// with its size, that many bytes, and a line ending:
+/// Reads `length` more bytes onto the end of `body`. Memory grows with the
+/// bytes that arrive, not with the size that the sender states, so a sender
+/// that states 16 MiB and sends nothing holds no more than a small buffer.
+/// The room for the body never goes past `ceiling`.
+fn read_into(
+    reader: &mut impl BufRead,
+    body: &mut Vec<u8>,
+    length: usize,
+    ceiling: usize,
+    hold: &mut Hold,
+) -> io::Result<()> {
+    let end = body.len() + length;
+    while body.len() < end {
+        // Twice as many bytes each time, but never more than `length` in all.
+        let start = body.len();
+        let step = (end - start).min(start.max(FIRST_READ));
+        make_room(body, start + step, ceiling, hold)?;
+        body.resize(start + step, 0);
+        read_exact(reader, &mut body[start..])?;
+    }
+    Ok(())
+}
+
+/// Makes room for `needed` bytes in all, and counts the new room in `hold`
+/// before it is set aside. The room doubles each time, so that a body that
+/// grows is copied only a few times, but it never goes past `ceiling`, or
+/// below `needed`.
+fn make_room(body: &mut Vec<u8>, needed: usize, ceiling: usize, hold: &mut Hold) -> io::Result<()> {
+    let room = body.capacity();
+    if needed <= room {
+        return Ok(());
+    }
+    let new_room = needed.max(room.saturating_mul(2).max(FIRST_READ).min(ceiling));
+    hold.take(new_room - room)?;
+    body.reserve_exact(new_room - body.len());
+    Ok(())
+}
+
+/// Fills `buffer`. A message that ends first is cut off.
+fn read_exact(reader: &mut impl BufRead, buffer: &mut [u8]) -> io::Result<()> {
+    reader.read_exact(buffer).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            cut_off()
+        } else {
+            error
+        }
+    })
+}
+
+/// Reads a chunked body and puts the pieces together, and counts it in
+/// `hold`. Each piece is a line with its size, that many bytes, and a line
+/// ending:
 ///
 /// ```text
 /// 5
@@ -726,7 +1021,7 @@ fn read_body(reader: &mut impl BufRead, length: usize) -> io::Result<Vec<u8>> {
 /// 0
 ///
 /// ```
-fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+fn read_chunks(reader: &mut impl BufRead, hold: &mut Hold) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
     loop {
         let line = read_line(reader)?;
@@ -735,29 +1030,45 @@ fn read_chunks(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
         let size = parse_chunk_size(size.trim_end_matches([' ', '\t']))?;
         if size == 0 {
             // The trailers end with an empty line, like headers do.
-            read_headers(reader)?;
+            read_headers(reader, hold)?;
             return Ok(body);
         }
         if size > MAX_BODY - body.len() {
             return Err(too_large());
         }
-        body.append(&mut read_body(reader, size)?);
+        read_into(reader, &mut body, size, MAX_BODY, hold)?;
         // `read_line` also takes a line feed alone, and could then miss that
         // the size is wrong by one.
-        if read_body(reader, 2)? != b"\r\n" {
+        let mut end = [0; 2];
+        read_exact(reader, &mut end)?;
+        if end != *b"\r\n" {
             return Err(bad("a chunk does not end where its size says"));
         }
     }
 }
 
-fn read_to_close(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
+/// Reads a body that ends when the connection closes, and counts it in
+/// `hold`.
+fn read_to_close(reader: &mut impl BufRead, hold: &mut Hold) -> io::Result<Vec<u8>> {
     let mut body = Vec::new();
-    // One byte over the limit shows that the body is too large.
-    reader.take(MAX_BODY as u64 + 1).read_to_end(&mut body)?;
-    if body.len() > MAX_BODY {
-        return Err(too_large());
+    loop {
+        let bytes = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if bytes.is_empty() {
+            return Ok(body);
+        }
+        let count = bytes.len();
+        if count > MAX_BODY - body.len() {
+            return Err(too_large());
+        }
+        let needed = body.len() + count;
+        make_room(&mut body, needed, MAX_BODY, hold)?;
+        body.extend_from_slice(bytes);
+        reader.consume(count);
     }
-    Ok(body)
 }
 
 /// Reads one line, without its line ending. The limit stops a caller from
@@ -819,10 +1130,14 @@ fn write_message(
         head.push_str("\r\n");
     }
     head.push_str("connection: close\r\n\r\n");
-    // One buffer, so the message leaves in as few network packets as it can.
+    // A small body goes in one buffer with the headers, so the message leaves
+    // in as few network packets as it can. A large one is not copied, so that
+    // it is never in memory twice.
     let mut message = head.into_bytes();
-    message.extend_from_slice(body);
+    let (first, rest) = body.split_at(body.len().min(FIRST_READ));
+    message.extend_from_slice(first);
     writer.write_all(&message)?;
+    writer.write_all(rest)?;
     writer.flush()
 }
 
@@ -891,6 +1206,26 @@ fn too_large() -> io::Error {
     ))
 }
 
+fn over_budget(limit: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::OutOfMemory,
+        format!(
+            "the messages under way would need more than {} of memory",
+            size(limit)
+        ),
+    )
+}
+
+/// A number of bytes in the largest unit that divides it.
+fn size(bytes: usize) -> String {
+    for (unit, name) in [(1 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
+        if bytes >= unit && bytes.is_multiple_of(unit) {
+            return format!("{} {name}", bytes / unit);
+        }
+    }
+    format!("{bytes} bytes")
+}
+
 fn bad(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -936,7 +1271,14 @@ mod tests {
 
     #[test]
     fn a_request_is_the_same_after_writing_and_reading() {
-        for sent in [sample(), Request::new("GET", "/"), Request::post("/x", "")] {
+        // A body over 64 KiB is written apart from its headers.
+        let large = Request::post("/large", vec![7; FIRST_READ + 1]);
+        for sent in [
+            sample(),
+            Request::new("GET", "/"),
+            Request::post("/x", ""),
+            large,
+        ] {
             assert_eq!(parse(&wire(&sent)).unwrap(), sent);
         }
     }
@@ -1347,7 +1689,8 @@ mod tests {
     {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        thread::spawn(move || serve_up_to(&listener, handler, limit, TIMEOUT));
+        let handler = move |request, _: &mut Hold| handler(request);
+        thread::spawn(move || serve_up_to(&listener, &Settings::new(), handler, limit));
         address
     }
 
@@ -1472,7 +1815,13 @@ mod tests {
         });
         let started = std::time::Instant::now();
         let request = Request::new("GET", "/events");
-        let error = send_with_timeout(address, &request, Duration::from_secs(20)).unwrap_err();
+        let error = send_with(
+            address,
+            &request,
+            Duration::from_secs(20),
+            &mut Hold::default(),
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("streams are not supported"),
             "{error}"
@@ -1512,7 +1861,7 @@ mod tests {
             ),
         ] {
             let started = std::time::Instant::now();
-            let error = send_with_timeout(address, &request, timeout).unwrap_err();
+            let error = send_with(address, &request, timeout, &mut Hold::default()).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert_eq!(error.to_string(), said);
             assert!(started.elapsed() >= timeout);
@@ -1531,9 +1880,17 @@ mod tests {
             })
         });
         let request = Request::new("GET", "/");
-        let error = send_with_timeout(address, &request, Duration::from_millis(200)).unwrap_err();
+        let wait = |millis| {
+            send_with(
+                address,
+                &request,
+                Duration::from_millis(millis),
+                &mut Hold::default(),
+            )
+        };
+        let error = wait(200).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        let reply = send_with_timeout(address, &request, Duration::from_secs(2)).unwrap();
+        let reply = wait(2000).unwrap();
         assert_eq!(reply.body_text(), Some("late"));
     }
 
@@ -1542,9 +1899,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         thread::spawn(move || {
-            serve_with_timeout(&listener, Duration::from_millis(200), |_| {
-                Response::new(200, "ok")
-            })
+            let settings = Settings::new().with_timeout(Duration::from_millis(200));
+            serve_with(&listener, &settings, |_, _| Response::new(200, "ok"))
         });
         // A caller that sends nothing is dropped after the server's timeout.
         let mut quiet = TcpStream::connect(address).unwrap();
@@ -1563,5 +1919,174 @@ mod tests {
         // A caller that is in time gets its answer.
         let reply = send(address, &Request::new("GET", "/")).unwrap();
         assert_eq!(reply.body_text(), Some("ok"));
+    }
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * KIB;
+
+    /// Waits until every connection has given back what it held.
+    fn wait_until_free(budget: &Budget) {
+        for _ in 0..100 {
+            if budget.held() == 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{} bytes were never given back", budget.held());
+    }
+
+    #[test]
+    fn holds_share_one_budget_and_give_it_back() {
+        let budget = Budget::new(100);
+        let mut first = budget.hold();
+        let mut second = budget.hold();
+        first.take(60).unwrap();
+        // What does not fit is not counted at all.
+        let error = second.take(41).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(
+            error.to_string(),
+            "the messages under way would need more than 100 bytes of memory"
+        );
+        assert_eq!(
+            (budget.held(), second.bytes(), budget.refused()),
+            (60, 0, 1)
+        );
+        second.take(40).unwrap();
+        assert_eq!(budget.held(), 100);
+        drop(first);
+        assert_eq!(budget.held(), 40);
+        second.keep(10);
+        assert_eq!((budget.held(), second.bytes()), (10, 10));
+        drop(second);
+        assert_eq!(budget.held(), 0);
+        assert!(Budget::new(usize::MAX).hold().take(usize::MAX).is_ok());
+    }
+
+    #[test]
+    fn the_limit_is_named_in_its_largest_unit() {
+        let named = |limit| over_budget(limit).to_string();
+        assert!(named(1 << 30).ends_with("more than 1 GiB of memory"));
+        assert!(named(3 * MAX_BODY).ends_with("more than 48 MiB of memory"));
+        assert!(named(100 * KIB).ends_with("more than 100 KiB of memory"));
+        assert!(named(KIB + 1).ends_with("more than 1025 bytes of memory"));
+    }
+
+    /// A body is counted while it is read, however its end is marked, so a
+    /// sender cannot get around the limit by not stating a size.
+    #[test]
+    fn bodies_are_counted_while_they_are_read() {
+        let large = vec![b'x'; 200 * KIB];
+        let mut chunked = b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+        for piece in large.chunks(20 * KIB) {
+            write!(chunked, "{:x}\r\n", piece.len()).unwrap();
+            chunked.extend_from_slice(piece);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let stated = wire(&Request::post("/", large.clone()));
+        let unstated = [&b"HTTP/1.1 200 OK\r\n\r\n"[..], &large].concat();
+        let read = |text: &[u8], hold: &mut Hold| -> io::Result<usize> {
+            let body = if text.starts_with(b"HTTP") {
+                read_response_in(&mut &text[..], "GET", hold)?.body
+            } else {
+                read_request_in(&mut &text[..], hold)?.body
+            };
+            Ok(body.len())
+        };
+        for text in [&stated, &chunked, &unstated] {
+            let budget = Budget::new(100 * KIB);
+            let mut hold = budget.hold();
+            let error = read(text, &mut hold).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+            assert_eq!(
+                error.to_string(),
+                "the messages under way would need more than 100 KiB of memory"
+            );
+            assert!(hold.bytes() <= 100 * KIB);
+            drop(hold);
+            assert_eq!(budget.held(), 0);
+
+            // With room enough, everything is counted.
+            let budget = Budget::new(MAX_BODY);
+            let mut hold = budget.hold();
+            assert_eq!(read(text, &mut hold).unwrap(), large.len());
+            assert!(hold.bytes() >= large.len());
+            assert_eq!(budget.held(), hold.bytes());
+        }
+
+        // A sender that states a size and sends less holds only a small
+        // buffer, so this ends as cut off, not as over the limit.
+        let text = format!("POST / HTTP/1.1\r\ncontent-length: {MAX_BODY}\r\n\r\nhello");
+        let mut hold = Budget::new(100 * KIB).hold();
+        let error = read_request_in(&mut text.as_bytes(), &mut hold).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Header lines are counted too.
+        let text = format!("GET / HTTP/1.1\r\nx: {}\r\n\r\n", "a".repeat(2000));
+        let mut hold = Budget::new(1000).hold();
+        let error = read_request_in(&mut text.as_bytes(), &mut hold).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    }
+
+    #[test]
+    fn interim_responses_give_back_what_they_held() {
+        let interim = format!("HTTP/1.1 100 Continue\r\nx: {}\r\n\r\n", "a".repeat(4000));
+        let text = format!(
+            "{}HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+            interim.repeat(3)
+        );
+        let budget = Budget::new(6000);
+        let mut hold = budget.hold();
+        let response = read_response_in(&mut text.as_bytes(), "GET", &mut hold).unwrap();
+        assert_eq!(response, Response::new(200, "ok"));
+        let lines = ["HTTP/1.1 200 OK", "content-length: 2", "", "ok"];
+        assert_eq!(hold.bytes(), lines.concat().len());
+    }
+
+    #[test]
+    fn a_server_with_a_budget_refuses_what_does_not_fit() {
+        let budget = Budget::new(MIB);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shared = budget.clone();
+        thread::spawn(move || {
+            let settings = Settings::new().with_budget(&shared);
+            serve_with(&listener, &settings, |request, hold| {
+                // The request is counted while the handler runs.
+                assert!(hold.bytes() >= request.body.len());
+                Response::new(200, request.body.len().to_string())
+            })
+        });
+
+        // The caller gets the reason, even though it is still sending when
+        // the server refuses, and the handler never sees the request. The
+        // body is too large to wait in the buffers of the connection.
+        let reply = send(address, &Request::post("/", vec![0; MAX_BODY])).unwrap();
+        assert_eq!(reply.status, 503);
+        assert_eq!(
+            reply.body_text(),
+            Some("the messages under way would need more than 1 MiB of memory")
+        );
+        wait_until_free(&budget);
+        assert_eq!(budget.refused(), 1);
+
+        // Below the limit, nothing changes.
+        for _ in 0..3 {
+            let reply = send(address, &Request::post("/", vec![0; 900 * KIB])).unwrap();
+            assert_eq!(reply, Response::new(200, (900 * KIB).to_string()));
+            wait_until_free(&budget);
+        }
+
+        // A reply is counted in the hold that it is read with.
+        let mut hold = budget.hold();
+        let mut small = Budget::new(10).hold();
+        let error = send_with(address, &Request::post("/", "x"), TIMEOUT, &mut small).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        let reply = send_with(address, &Request::post("/", "x"), TIMEOUT, &mut hold).unwrap();
+        assert_eq!(reply.body_text(), Some("1"));
+        assert!(hold.bytes() > 0);
+        drop(hold);
+        wait_until_free(&budget);
     }
 }

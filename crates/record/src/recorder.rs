@@ -9,17 +9,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
-use unblame_http::{Request, Response};
+use unblame_http::{Budget, Hold, Request, Response, Settings};
+
+/// The most memory, in bytes, that the messages under way through one
+/// [`Recorder`] may take together: 1 GiB.
+pub const MAX_MEMORY: usize = 1024 * 1024 * 1024;
 
 /// Records the traffic of one or more services to one file.
 ///
 /// Passing the traffic on always comes first. If the file cannot be written,
 /// for example because the disk is full, the services keep working, nothing
 /// more is recorded, and [`Recorder::finish`] returns the error.
+///
+/// The messages under way to and from all the watched services share
+/// [`MAX_MEMORY`]. A request that would go over it gets `503 Service
+/// Unavailable`, with a reason that names the limit. It never reaches the
+/// service, so it is not recorded. A reply that would go over it is not
+/// passed on: the caller gets `502 Bad Gateway` with the reason, and the
+/// reason is recorded.
 pub struct Recorder {
     log: Arc<Log>,
     /// How long one read or write may wait, on both sides of the recorder.
     timeout: Duration,
+    /// The memory that all the watched services share.
+    budget: Budget,
 }
 
 impl Recorder {
@@ -37,7 +50,7 @@ impl Recorder {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = options.open(path)?;
         file.write_all(&format::file_header())?;
-        Ok(Self::new(file))
+        Ok(Self::new(file, MAX_MEMORY))
     }
 
     /// Sets how long one read or one write may wait, both for a caller and for
@@ -49,9 +62,11 @@ impl Recorder {
         self
     }
 
-    fn new(file: File) -> Self {
+    /// A recorder whose messages under way take at most `memory` bytes.
+    fn new(file: File, memory: usize) -> Self {
         Self {
             timeout: unblame_http::TIMEOUT,
+            budget: Budget::new(memory),
             log: Arc::new(Log {
                 clock: AtomicU64::new(0),
                 output: Mutex::new(Output {
@@ -82,18 +97,28 @@ impl Recorder {
         let log = Arc::clone(&self.log);
         let service = service.to_owned();
         let timeout = self.timeout;
+        let settings = Settings::new()
+            .with_timeout(timeout)
+            .with_budget(&self.budget);
         thread::Builder::new()
             .name(format!("record-{service}"))
             .spawn(move || {
                 let handler_log = Arc::clone(&log);
-                let result = unblame_http::serve_with_timeout(&listener, timeout, move |request| {
-                    handler_log.pass_on(&service, address, request, timeout)
-                });
+                let result =
+                    unblame_http::serve_with(&listener, &settings, move |request, hold| {
+                        handler_log.pass_on(&service, address, request, timeout, hold)
+                    });
                 if let Err(error) = result {
                     log.output().fail(error);
                 }
             })?;
         Ok(new_address)
+    }
+
+    /// How many requests and replies did not fit in [`MAX_MEMORY`] so far.
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        self.budget.refused()
     }
 
     /// Ends the recording and returns how many exchanges it holds. An exchange
@@ -138,15 +163,18 @@ impl Log {
     /// Sends a request to the service, records the exchange and returns the
     /// reply. Writing comes before returning, so once a caller has its reply,
     /// the exchange is in the file.
+    ///
+    /// The reply is counted in `hold`, the hold of the caller's connection.
     fn pass_on(
         &self,
         service: &str,
         address: SocketAddr,
         request: Request,
         timeout: Duration,
+        hold: &mut Hold,
     ) -> Response {
         let start = self.tick();
-        let reply = unblame_http::send_with_timeout(address, &request, timeout)
+        let reply = unblame_http::send_with(address, &request, timeout, hold)
             .map_err(|error| crate::reason(&error));
         let exchange = Exchange {
             service: service.to_owned(),
@@ -155,8 +183,11 @@ impl Log {
             request,
             reply,
         };
-        let record = format::exchange_record(&exchange);
-        self.output().write(record);
+        // Made while the file is locked, so that only one record at a time is
+        // in memory beside the messages it copies.
+        let mut output = self.output();
+        output.write(format::exchange_record(&exchange));
+        drop(output);
         exchange.reply.unwrap_or_else(|reason| {
             Response::new(502, format!("the service did not answer: {reason}"))
         })
@@ -196,6 +227,7 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     /// On Linux, every write to `/dev/full` fails as if the disk were full.
     #[test]
@@ -206,7 +238,7 @@ mod tests {
         thread::spawn(move || unblame_http::serve(&listener, |_| Response::new(200, "fine")));
 
         let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-        let recorder = Recorder::new(full);
+        let recorder = Recorder::new(full, MAX_MEMORY);
         let address = recorder.watch("stock", address).unwrap();
         for _ in 0..2 {
             let reply = unblame_http::send(address, &Request::new("GET", "/")).unwrap();
@@ -214,5 +246,89 @@ mod tests {
         }
         let error = recorder.finish().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    }
+
+    /// Starts a service on a free local port.
+    fn start<H>(handler: H) -> SocketAddr
+    where
+        H: Fn(Request) -> Response + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || unblame_http::serve(&listener, handler));
+        address
+    }
+
+    #[test]
+    fn the_watched_services_share_one_limit_on_memory() {
+        const KIB: usize = 1024;
+        let name = format!("unblame-recorder-memory-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&format::file_header()).unwrap();
+        let recorder = Recorder::new(file, 1024 * KIB);
+        let send = |address, request: &Request| unblame_http::send(address, request).unwrap();
+
+        // `slow` says when a request has come, and answers when it is told to.
+        let (came, has_come) = mpsc::channel();
+        let (go, told) = mpsc::channel::<()>();
+        let told = Mutex::new(told);
+        let slow = start(move |request| {
+            came.send(()).unwrap();
+            told.lock().unwrap().recv().unwrap();
+            Response::new(200, request.body.len().to_string())
+        });
+        let slow = recorder.watch("slow", slow).unwrap();
+        let large = start(|_| Response::new(200, vec![0; 600 * KIB]));
+        let large = recorder.watch("large", large).unwrap();
+        let echo = recorder
+            .watch("echo", start(|request| Response::new(200, request.body)))
+            .unwrap();
+
+        // The first request holds 600 KiB until `slow` answers.
+        let first = Request::post("/first", vec![1; 600 * KIB]);
+        let first = thread::spawn(move || send(slow, &first));
+        has_come.recv().unwrap();
+
+        // Another 600 KiB does not fit, whichever service it goes to.
+        let reply = send(echo, &Request::post("/refused", vec![2; 600 * KIB]));
+        let reason = "the messages under way would need more than 1 MiB of memory";
+        assert_eq!((reply.status, reply.body_text()), (503, Some(reason)));
+        let reply = send(large, &Request::new("GET", "/large"));
+        assert_eq!(reply.status, 502);
+        // Below the limit, nothing changes.
+        let reply = send(echo, &Request::post("/small", "small"));
+        assert_eq!(reply, Response::new(200, "small"));
+
+        go.send(()).unwrap();
+        let reply = first.join().unwrap();
+        assert_eq!(reply, Response::new(200, (600 * KIB).to_string()));
+
+        // Once the memory is free again, a large request passes as before.
+        for _ in 0..100 {
+            if recorder.budget.held() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(recorder.budget.held(), 0);
+        go.send(()).unwrap();
+        let reply = send(slow, &Request::post("/after", vec![3; 600 * KIB]));
+        assert_eq!(reply, Response::new(200, (600 * KIB).to_string()));
+
+        assert_eq!(recorder.refused(), 2);
+        assert_eq!(recorder.finish().unwrap(), 4);
+        let exchanges = crate::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // In the order they came. The refused request never reached a
+        // service, so it is not here.
+        let paths: Vec<_> = exchanges.iter().map(|e| e.request.path.as_str()).collect();
+        assert_eq!(paths, ["/first", "/large", "/small", "/after"]);
+        assert_eq!(exchanges[0].request.body, vec![1; 600 * KIB]);
+        assert_eq!(exchanges[1].reply, Err(reason.to_owned()));
     }
 }

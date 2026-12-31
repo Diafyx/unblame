@@ -60,17 +60,34 @@ fn service(statuses: &'static [u16]) -> io::Result<SocketAddr> {
 }
 
 /// Judges three changes. `nothing` has the statuses with nothing undone, and
-/// `undone` has those with each of the changes undone.
+/// `undone` has those with each of the changes undone. With all of them
+/// undone together, the statuses are those with nothing undone.
 fn report(recorded: &[u16], nothing: &'static [u16], undone: [&'static [u16]; 3]) -> Report {
+    report_together(recorded, nothing, undone, nothing)
+}
+
+/// Like [`report`], with `together` as the statuses with all three changes
+/// undone together.
+fn report_together(
+    recorded: &[u16],
+    nothing: &'static [u16],
+    undone: [&'static [u16]; 3],
+    together: &'static [u16],
+) -> Report {
     judge(
         &recording(recorded),
         "shop",
         &CHANGES,
         DEFAULT_TIMES,
-        |change| {
-            let statuses = change.map_or(nothing, |change| {
-                undone[CHANGES.iter().position(|name| name == change).unwrap()]
-            });
+        |changes| {
+            let statuses = match changes {
+                [] => nothing,
+                [change] => undone[CHANGES.iter().position(|name| name == *change).unwrap()],
+                _ => {
+                    assert_eq!(changes, CHANGES.each_ref());
+                    together
+                }
+            };
             Ok((service(statuses)?, ()))
         },
     )
@@ -148,7 +165,8 @@ A change can be tested only if every replay with nothing undone matches the reco
 #[test]
 fn a_change_that_fixes_only_some_failures_is_not_the_whole_cause() {
     let same: &[u16] = &[502, 502, 502];
-    let report = report(same, same, [same, &[200, 502, 502], &[502, 200, 200]]);
+    let undone: [&'static [u16]; 3] = [same, &[200, 502, 502], &[502, 200, 200]];
+    let report = report_together(same, same, undone, &[200, 200, 200]);
     assert_eq!(
         results(&report),
         [(RuledOut, 0, 0), (Confirmed, 1, 0), (Confirmed, 2, 0)]
@@ -162,21 +180,98 @@ With nothing undone, the same requests fail again (3 replays).
   shop: ruled out, undoing it fixes 0 of 3 failed requests (3 replays)
   stock: confirmed by replay, undoing it fixes 1 of 3 failed requests (3 replays)
   payment: confirmed by replay, undoing it fixes 2 of 3 failed requests (3 replays)
-No single change fixes every failed request. Several changes may cause the failure together, or the cause is not listed."
+  all changes together: confirmed by replay, undoing them fixes 3 of 3 failed requests (3 replays)
+No single change fixes every failed request, but undoing all of them together does. \
+The cause needs more than one change undone."
     );
 }
 
 #[test]
 fn the_report_says_when_no_single_change_fixes_the_failure() {
+    // Shop and payment each break the request on their own, so undoing only
+    // one of them fixes nothing.
+    let same: &[u16] = &[200, 502];
+    let report = report_together(same, same, [same; 3], &[200, 200]);
+    assert_eq!(results(&report), [(RuledOut, 0, 0); 3]);
+    assert_eq!(report.causes(), [""; 0]);
+    let together = report.together.as_ref().unwrap();
+    assert_eq!(together.change, "shop, stock, payment");
+    assert_eq!(
+        (together.verdict, together.fixed, together.new_problems),
+        (Confirmed, 1, 0)
+    );
+    assert_eq!(
+        (together.replays, together.unstable),
+        (DEFAULT_TIMES, false)
+    );
+    assert!(!report.unstable());
+    let text = report.to_string();
+    assert!(
+        text.ends_with(
+            "\n  all changes together: confirmed by replay, undoing them fixes 1 of 1 failed requests (3 replays)\n\
+             No single change fixes every failed request, but undoing all of them together does. \
+             The cause needs more than one change undone."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_report_says_when_no_listed_change_is_the_cause() {
+    // The request fails with the old version of every service too.
     let same: &[u16] = &[200, 502];
     let report = report(same, same, [same; 3]);
     assert_eq!(results(&report), [(RuledOut, 0, 0); 3]);
+    let together = report.together.as_ref().unwrap();
+    assert_eq!((together.verdict, together.fixed), (RuledOut, 0));
     assert_eq!(report.causes(), [""; 0]);
     let text = report.to_string();
     assert!(
-        text.contains("\nNo single change fixes every failed request."),
+        text.ends_with(
+            "\n  all changes together: ruled out, undoing them fixes 0 of 1 failed requests (3 replays)\n\
+             Undoing all the changes together fixes none of the failed requests either, \
+             so none of the listed changes caused them. The cause is not in the list, \
+             such as a change of data or of a service without an `old` command."
+        ),
         "{text}"
     );
+}
+
+#[test]
+fn undoing_all_the_changes_names_no_cause_if_it_is_not_a_clean_fix() {
+    let same: &[u16] = &[200, 502, 502];
+    let cases: [(&'static [u16], &str); 3] = [
+        // Only one of the two failed requests works.
+        (
+            &[200, 200, 502],
+            "confirmed by replay, undoing them fixes 1 of 2 failed requests (3 replays)",
+        ),
+        // Both work, but the request that worked now fails.
+        (
+            &[500, 200, 200],
+            "confirmed by replay, undoing them fixes 2 of 2 failed requests, \
+             but 1 of 3 requests go wrong in a new way (3 replays)",
+        ),
+        // Nothing works, and a failed request is now refused.
+        (
+            &[200, 404, 502],
+            "cannot tell, undoing them fixes 0 of 2 failed requests, \
+             but 1 of 3 requests go wrong in a new way (3 replays)",
+        ),
+    ];
+    for (together, line) in cases {
+        let report = report_together(same, same, [same; 3], together);
+        assert_eq!(report.causes(), [""; 0]);
+        let text = report.to_string();
+        assert!(
+            text.ends_with(&format!(
+                "\n  all changes together: {line}\n\
+                 No single change fixes every failed request. \
+                 Several changes may cause the failure together, or the cause is not listed."
+            )),
+            "{together:?}\n{text}"
+        );
+    }
 }
 
 #[test]
@@ -242,47 +337,60 @@ impl Drop for Running<'_> {
 }
 
 /// Judges one failed request, and returns when each copy started and stopped.
-fn copies(statuses: &'static [u16], times: usize) -> Vec<String> {
+/// `statuses` gives the statuses of a copy from the changes undone in it.
+fn copies(statuses: impl Fn(&[&&str]) -> &'static [u16], times: usize) -> Vec<String> {
     let log = RefCell::new(Vec::new());
-    judge(&recording(&[502]), "shop", &CHANGES, times, |change| {
-        log.borrow_mut().push(format!("start {change:?}"));
-        Ok((service(statuses)?, Running(&log)))
+    judge(&recording(&[502]), "shop", &CHANGES, times, |changes| {
+        log.borrow_mut().push(format!("start {changes:?}"));
+        Ok((service(statuses(changes))?, Running(&log)))
     })
     .unwrap();
     log.into_inner()
 }
 
+/// The copies of [`copies`], each started `times` times.
+fn expected(copies: &[&str], times: usize) -> Vec<String> {
+    copies
+        .iter()
+        .flat_map(|changes| {
+            let start = format!("start {changes}");
+            (0..times).flat_map(move |_| [start.clone(), "stop".to_owned()])
+        })
+        .collect()
+}
+
 #[test]
 fn every_replay_has_its_own_copy_with_at_most_one_change_undone() {
-    assert_eq!(
-        copies(&[502], 1),
-        [
-            "start None",
-            "stop",
-            "start Some(\"shop\")",
-            "stop",
-            "start Some(\"stock\")",
-            "stop",
-            "start Some(\"payment\")",
-            "stop"
-        ]
-    );
-    let twice: Vec<_> = [
-        "None",
-        "Some(\"shop\")",
-        "Some(\"stock\")",
-        "Some(\"payment\")",
-    ]
-    .iter()
-    .flat_map(|change| {
-        let start = format!("start {change}");
-        [start.clone(), "stop".to_owned(), start, "stop".to_owned()]
-    })
-    .collect();
-    assert_eq!(copies(&[502], 2), twice);
+    // Undoing payment fixes the failure, so all three changes are never
+    // undone together.
+    let payment = |changes: &[&&str]| -> &'static [u16] {
+        if changes == [&"payment"] {
+            &[200]
+        } else {
+            &[502]
+        }
+    };
+    let alone = ["[]", "[\"shop\"]", "[\"stock\"]", "[\"payment\"]"];
+    for times in [1, 2] {
+        assert_eq!(copies(payment, times), expected(&alone, times));
+    }
     // Without the failure there is nothing more to learn.
     for times in [1, 2, DEFAULT_TIMES] {
-        assert_eq!(copies(&[200], times), ["start None", "stop"]);
+        assert_eq!(copies(|_| &[200], times), ["start []", "stop"]);
+    }
+}
+
+#[test]
+fn every_change_is_undone_together_only_if_no_single_one_is_the_cause() {
+    let all = [
+        "[]",
+        "[\"shop\"]",
+        "[\"stock\"]",
+        "[\"payment\"]",
+        "[\"shop\", \"stock\", \"payment\"]",
+    ];
+    for times in [1, 2] {
+        assert_eq!(copies(|_| &[502], times), expected(&all, times));
     }
 }
 
@@ -349,20 +457,22 @@ fn a_change_whose_copy_does_not_start_cannot_be_told_and_the_rest_are_tested() {
         &CHANGES,
         DEFAULT_TIMES,
         |change| {
-            starts.borrow_mut().push(change.copied());
+            starts
+                .borrow_mut()
+                .push(change.first().map(|change| **change));
             let payment_starts = starts
                 .borrow()
                 .iter()
                 .filter(|start| **start == Some("payment"))
                 .count();
-            match change {
-                Some(&"stock") => Err(io::Error::other(
+            match *change {
+                [&"stock"] => Err(io::Error::other(
                     "stock did not start (exit status: 3).\nThe last lines it printed:\n  | no",
                 )),
-                Some(&"payment") if payment_starts > 1 => {
+                [&"payment"] if payment_starts > 1 => {
                     Err(io::Error::other("payment did not start"))
                 }
-                Some(&"payment") => Ok((service(&[200, 200])?, ())),
+                [&"payment"] => Ok((service(&[200, 200])?, ())),
                 _ => Ok((service(&[200, 502])?, ())),
             }
         },
@@ -414,9 +524,9 @@ fn a_cause_is_still_named_when_another_change_cannot_be_tested() {
         "shop",
         &CHANGES,
         DEFAULT_TIMES,
-        |change| match change {
-            Some(&"stock") => Err(io::Error::other("stock did not start")),
-            Some(&"payment") => Ok((service(&[200])?, ())),
+        |change| match *change {
+            [&"stock"] => Err(io::Error::other("stock did not start")),
+            [&"payment"] => Ok((service(&[200])?, ())),
             _ => Ok((service(&[502])?, ())),
         },
     )
@@ -432,7 +542,7 @@ fn a_cause_is_still_named_when_another_change_cannot_be_tested() {
 /// A copy of the services, as the tests below see it.
 #[derive(Clone, Copy)]
 struct Started {
-    /// The change that is undone in it.
+    /// The change that is undone in it, `all` when every change is.
     undone: Option<&'static str>,
     /// How many copies with the same change undone started before it.
     nth: usize,
@@ -451,7 +561,11 @@ fn flaky(
     let mut started = HashMap::new();
     let mut number = 0;
     judge(&recording(recorded), "shop", &CHANGES, times, |undone| {
-        let undone = undone.copied();
+        let undone = match undone {
+            [] => None,
+            [change] => Some(**change),
+            _ => Some("all"),
+        };
         let nth = started.entry(undone).or_insert(0);
         let copy = Started {
             undone,
@@ -647,7 +761,7 @@ The cause is payment."
 
 /// Starts a service that answers `/0` with 200 after 1.5 seconds, and every
 /// other request with 502 at once.
-fn slow(_: Option<&&str>) -> io::Result<(SocketAddr, ())> {
+fn slow(_: &[&&str]) -> io::Result<(SocketAddr, ())> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     thread::spawn(move || {
@@ -676,4 +790,88 @@ fn a_slow_reply_needs_a_longer_timeout() {
     assert!(!report.timed_out);
     assert_eq!(report.mismatches, 0);
     assert_eq!(report.baseline, 1);
+}
+
+#[test]
+fn one_change_is_never_undone_again_as_all_changes_together() {
+    let starts = RefCell::new(0);
+    let report = judge(&recording(&[502]), "shop", &["payment"], 2, |_| {
+        *starts.borrow_mut() += 1;
+        Ok((service(&[502])?, ()))
+    })
+    .unwrap();
+    assert_eq!(report.together, None);
+    assert_eq!(starts.into_inner(), 4);
+    assert!(report.to_string().ends_with(
+        "\nNo single change fixes every failed request. \
+         Several changes may cause the failure together, or the cause is not listed."
+    ));
+}
+
+#[test]
+fn all_changes_together_are_not_undone_after_an_unstable_result() {
+    // Undoing payment fixes the failure only in the first replay.
+    let report = flaky(&[502], 3, |copy, _| {
+        if copy.undone == Some("payment") && copy.nth == 0 {
+            200
+        } else {
+            502
+        }
+    });
+    assert!(report.results[2].unstable);
+    assert_eq!(report.together, None);
+    assert!(
+        report
+            .to_string()
+            .ends_with("because the failure is unstable.")
+    );
+}
+
+#[test]
+fn undoing_all_changes_together_can_be_unstable_too() {
+    // With all of them undone, the failure is fixed only in the second replay.
+    let report = flaky(&[502], 3, |copy, _| {
+        if copy.undone == Some("all") && copy.nth == 1 {
+            200
+        } else {
+            502
+        }
+    });
+    let together = report.together.as_ref().unwrap();
+    assert_eq!((together.verdict, together.unstable), (CannotTell, true));
+    assert_eq!(together.replays, 2);
+    assert!(report.unstable());
+    let text = report.to_string();
+    assert!(
+        text.ends_with(
+            "\n  all changes together: cannot tell, the replays do not agree, \
+             so the failure is unstable (2 replays)\n\
+             No cause is named, because the failure is unstable."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_copy_with_all_changes_undone_that_does_not_start_names_no_cause() {
+    let report = judge(&recording(&[502]), "shop", &CHANGES, 1, |changes| {
+        if changes.len() > 1 {
+            Err(io::Error::other("shop v1 does not fit stock v1\nmore"))
+        } else {
+            Ok((service(&[502])?, ()))
+        }
+    })
+    .unwrap();
+    let together = report.together.as_ref().unwrap();
+    assert_eq!((together.verdict, together.replays), (CannotTell, 0));
+    let text = report.to_string();
+    assert!(
+        text.ends_with(
+            "\n  all changes together: cannot tell, because a copy with them undone \
+             did not start: shop v1 does not fit stock v1\n\
+             No single change fixes every failed request. \
+             Several changes may cause the failure together, or the cause is not listed."
+        ),
+        "{text}"
+    );
 }

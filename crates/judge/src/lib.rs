@@ -31,14 +31,26 @@
 //! wrong in a new way in both or in neither. The exact status may differ: `200`
 //! and `201` both work.
 //!
+//! If no single change fixes every failed request, the traffic is replayed
+//! once more with every change undone together, in [`Report::together`].
+//! That tells two cases apart:
+//!
+//! - Undoing every change fixes every failed request. Then the cause is among
+//!   the changes, but more than one of them must be undone. For example, two
+//!   changes each break the same requests on their own, so undoing one of
+//!   them fixes nothing.
+//! - Undoing every change fixes nothing. Then the requests fail with the old
+//!   version of every service too, so none of the changes caused the failure.
+//!
+//! This replay runs only if there is more than one change, every change could
+//! be tested, and the failure is stable. When one change fixes every failed
+//! request, no more copies start than for the changes one at a time.
+//!
 //! What the result can and cannot tell:
 //!
 //! - A failure that comes and goes can still give a wrong result if it happens
 //!   to behave the same way in every replay. More replays make this less
 //!   likely, but each one starts a fresh copy, so judging takes longer.
-//! - If two changes each cause the failure on their own, undoing one of them
-//!   fixes nothing. Both are ruled out, and the report says that no single
-//!   change fixes every failed request.
 //! - The limits of [`unblame_replay`] are limits here too.
 //!
 //! # Example
@@ -58,9 +70,10 @@
 //!     reply: Ok(Response::new(502, "order failed")),
 //! }];
 //!
-//! // Starts a copy of the services. This one fails unless payment is undone.
-//! let start = |undone: Option<&&str>| {
-//!     let status = if undone == Some(&"payment") { 200 } else { 502 };
+//! // Starts a copy of the services, with the changes in `undone` undone. This
+//! // one fails unless payment is undone.
+//! let start = |undone: &[&&str]| {
+//!     let status = if undone.contains(&&"payment") { 200 } else { 502 };
 //!     let copy = TcpListener::bind("127.0.0.1:0")?;
 //!     let address = copy.local_addr()?;
 //!     std::thread::spawn(move || {
@@ -152,6 +165,11 @@ pub struct Report {
     pub mismatches: usize,
     /// One result for each change, in the order the changes were given.
     pub results: Vec<Tested>,
+    /// The result with every change undone together. Its
+    /// [`Tested::change`] names them all. It is `None` if this was not
+    /// tested: when one change fixes every failed request, when there is only
+    /// one change, or when a result above cannot be trusted.
+    pub together: Option<Tested>,
     /// Whether a request in any replay got no reply because a service took
     /// too long. More time may then change the result.
     pub timed_out: bool,
@@ -170,11 +188,39 @@ impl Report {
     }
 
     /// Whether the replays showed a failure that comes and goes: with nothing
-    /// undone, or with one of the changes undone.
+    /// undone, with one of the changes undone, or with all of them.
     #[must_use]
     pub fn unstable(&self) -> bool {
         (self.mismatches > 0 && self.baseline > 1)
-            || self.results.iter().any(|tested| tested.unstable)
+            || self
+                .results
+                .iter()
+                .chain(&self.together)
+                .any(|tested| tested.unstable)
+    }
+
+    /// The last line when no single change fixes every failed request, the
+    /// failure is stable, and every change could be tested.
+    fn no_single_cause(&self) -> &'static str {
+        match &self.together {
+            Some(together)
+                if together.verdict == Verdict::Confirmed
+                    && together.fixed == self.failures
+                    && together.new_problems == 0 =>
+            {
+                "No single change fixes every failed request, but undoing all of them together does. \
+                 The cause needs more than one change undone."
+            }
+            Some(together) if together.verdict == Verdict::RuledOut => {
+                "Undoing all the changes together fixes none of the failed requests either, \
+                 so none of the listed changes caused them. The cause is not in the list, \
+                 such as a change of data or of a service without an `old` command."
+            }
+            _ => {
+                "No single change fixes every failed request. \
+                 Several changes may cause the failure together, or the cause is not listed."
+            }
+        }
     }
 }
 
@@ -186,6 +232,7 @@ impl fmt::Display for Report {
             baseline,
             mismatches,
             results,
+            together,
             timed_out: _,
         } = self;
         writeln!(f, "{failures} of {requests} recorded requests failed.")?;
@@ -217,33 +264,24 @@ impl fmt::Display for Report {
             Replays(*baseline)
         )?;
         for tested in results {
-            let Tested {
-                change,
-                verdict,
-                fixed,
-                new_problems,
-                replays,
-                unstable,
-                not_started,
-            } = tested;
-            write!(f, "  {change}: {verdict}, ")?;
-            if let Some(why) = not_started {
-                let why = why.lines().next().unwrap_or_default();
-                writeln!(f, "because a copy with it undone did not start: {why}")?;
-                continue;
+            Line {
+                tested,
+                name: &tested.change,
+                them: false,
+                failures: *failures,
+                requests: *requests,
             }
-            if *unstable {
-                f.write_str("the replays do not agree, so the failure is unstable")?;
-            } else {
-                write!(f, "undoing it fixes {fixed} of {failures} failed requests")?;
-                if *new_problems > 0 {
-                    write!(
-                        f,
-                        ", but {new_problems} of {requests} requests go wrong in a new way"
-                    )?;
-                }
+            .fmt(f)?;
+        }
+        if let Some(tested) = together {
+            Line {
+                tested,
+                name: "all changes together",
+                them: true,
+                failures: *failures,
+                requests: *requests,
             }
-            writeln!(f, " ({})", Replays(*replays))?;
+            .fmt(f)?;
         }
         match self.causes()[..] {
             [] if self.unstable() => {
@@ -253,10 +291,7 @@ impl fmt::Display for Report {
                 "No change that could be tested fixes every failed request. \
                  The cause may be a change that could not be tested.",
             ),
-            [] => f.write_str(
-                "No single change fixes every failed request. \
-                 Several changes may cause the failure together, or the cause is not listed.",
-            ),
+            [] => f.write_str(self.no_single_cause()),
             [cause] => write!(f, "The cause is {cause}."),
             ref causes => write!(
                 f,
@@ -264,6 +299,53 @@ impl fmt::Display for Report {
                 causes.join(", ")
             ),
         }
+    }
+}
+
+/// One line of the report: what the replays say about one change, or about
+/// all of them together.
+struct Line<'a> {
+    tested: &'a Tested,
+    name: &'a str,
+    /// Whether the line is about more than one change, so it says "them".
+    them: bool,
+    failures: usize,
+    requests: usize,
+}
+
+impl fmt::Display for Line<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Tested {
+            verdict,
+            fixed,
+            new_problems,
+            replays,
+            unstable,
+            not_started,
+            change: _,
+        } = self.tested;
+        let (name, failures, requests) = (self.name, self.failures, self.requests);
+        let it = if self.them { "them" } else { "it" };
+        write!(f, "  {name}: {verdict}, ")?;
+        if let Some(why) = not_started {
+            let why = why.lines().next().unwrap_or_default();
+            return writeln!(f, "because a copy with {it} undone did not start: {why}");
+        }
+        if *unstable {
+            f.write_str("the replays do not agree, so the failure is unstable")?;
+        } else {
+            write!(
+                f,
+                "undoing {it} fixes {fixed} of {failures} failed requests"
+            )?;
+            if *new_problems > 0 {
+                write!(
+                    f,
+                    ", but {new_problems} of {requests} requests go wrong in a new way"
+                )?;
+            }
+        }
+        writeln!(f, " ({})", Replays(*replays))
     }
 }
 
@@ -280,12 +362,14 @@ impl fmt::Display for Replays {
 }
 
 /// Replays the requests to `service` `times` times with nothing undone, then
-/// `times` times for each change with only that change undone.
+/// `times` times for each change with only that change undone. If no single
+/// change fixes every failed request, it replays `times` times more with
+/// every change undone together. The module docs say when.
 ///
-/// `start` starts a fresh copy of the services, with one change undone or with
-/// none. It returns the address customers call, and a value that keeps the copy
-/// running. That value is dropped after the replay, before the next copy
-/// starts.
+/// `start` starts a fresh copy of the services, with the changes it gets
+/// undone. With none, nothing is undone. It returns the address customers
+/// call, and a value that keeps the copy running. That value is dropped after
+/// the replay, before the next copy starts.
 ///
 /// There are fewer replays when more cannot change the result. If a replay
 /// with nothing undone does not match the recording, there are no more
@@ -307,7 +391,7 @@ pub fn judge<C: fmt::Display, Running>(
     service: &str,
     changes: &[C],
     times: usize,
-    start: impl FnMut(Option<&C>) -> io::Result<(SocketAddr, Running)>,
+    start: impl FnMut(&[&C]) -> io::Result<(SocketAddr, Running)>,
 ) -> io::Result<Report> {
     judge_with_timeout(
         recording,
@@ -331,7 +415,7 @@ pub fn judge_with_timeout<C: fmt::Display, Running>(
     changes: &[C],
     times: usize,
     timeout: Duration,
-    mut start: impl FnMut(Option<&C>) -> io::Result<(SocketAddr, Running)>,
+    mut start: impl FnMut(&[&C]) -> io::Result<(SocketAddr, Running)>,
 ) -> io::Result<Report> {
     let replies: Vec<_> = recording
         .iter()
@@ -365,18 +449,18 @@ pub fn judge_with_timeout<C: fmt::Display, Running>(
     let mut baseline = 0;
     let mut mismatches = 0;
     while baseline < times && mismatches == 0 {
-        let answers = replay(start(None)?)?;
+        let answers = replay(start(&[])?)?;
         baseline += 1;
         mismatches = answers.iter().filter(|answer| !same_status(answer)).count();
     }
 
-    let mut results = Vec::new();
-    for change in changes {
+    // Replays with the changes in `undone` undone, and weighs the result.
+    let mut test = |name: String, undone: &[&C]| {
         let mut runs = Vec::new();
         let mut not_started = None;
         // Stops early when the replays so far do not agree.
         while mismatches == 0 && runs.len() < times && runs.iter().all(|run| *run == runs[0]) {
-            match start(Some(change)) {
+            match start(undone) {
                 Ok(copy) => runs.push(outcomes(&replay(copy)?)),
                 Err(error) => {
                     not_started = Some(error.to_string());
@@ -384,14 +468,34 @@ pub fn judge_with_timeout<C: fmt::Display, Running>(
                 }
             }
         }
-        results.push(weigh(change.to_string(), &runs, not_started));
+        Ok::<_, io::Error>(weigh(name, &runs, not_started))
+    };
+    let mut results = Vec::new();
+    for change in changes {
+        results.push(test(change.to_string(), &[change])?);
     }
+    let stuck = mismatches == 0
+        && changes.len() > 1
+        && results
+            .iter()
+            .all(|tested| !tested.unstable && tested.not_started.is_none())
+        && !results
+            .iter()
+            .any(|tested| tested.verdict == Verdict::Confirmed && tested.fixed == failures);
+    let together = if stuck {
+        let all: Vec<&C> = changes.iter().collect();
+        let names: Vec<String> = changes.iter().map(ToString::to_string).collect();
+        Some(test(names.join(", "), &all)?)
+    } else {
+        None
+    };
     Ok(Report {
         requests: replies.len(),
         failures,
         baseline,
         mismatches,
         results,
+        together,
         timed_out,
     })
 }

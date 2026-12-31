@@ -4,7 +4,8 @@
 //! Every replay gets a fresh copy of every service. In a copy, at most one
 //! service runs its old version. The others run their new one, as in the
 //! recording. Only if no single change is the cause, the last copies run the
-//! old version of every service that has one.
+//! old version of every service that has one, and then of smaller sets of
+//! them, to find the changes that must be undone together.
 
 use crate::check;
 use crate::config::{Command, Config, Service};
@@ -159,7 +160,7 @@ fn run(judging: &Judging) -> Result<bool, String> {
             config.timeout,
         ));
     }
-    Ok(!report.causes().is_empty())
+    Ok(report.found())
 }
 
 /// Starts a copy with the services in `undone` on their old version, and

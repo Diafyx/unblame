@@ -175,13 +175,28 @@ A failed request that is now refused, with a status like 404, does not count as 
 
 If no single change fixes every failed request, unblame replays once more with all the changes undone together, and the report has one more line, `all changes together: ...`. This tells two cases apart. If undoing them all fixes every failed request, the cause is among the changes, but more than one of them must be undone: for example, two changes that each break the same requests on their own. If it fixes nothing, the requests fail with the old version of every service too, so none of the changes caused them. This replay runs only when there is more than one change, every change could be tested, and the failure is stable. When one change is the cause, there are no extra copies.
 
+In the first case, unblame then looks for the changes that must be undone together. First it undoes together the changes that fixed some failed requests on their own. Then it leaves out one change at a time, and keeps it out if the rest still fix every failed request. That is at most one more test for each change, so you know the most copies it can take. Each set it tries gets a line, and the last line names the set. For example, with two services `a` and `b` that each break every order on their own:
+
+```text
+  a: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+  b: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+  shop: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)
+  all changes together: confirmed by replay, undoing them fixes 2 of 2 failed requests (3 replays)
+  b and shop together: ruled out, undoing them fixes 0 of 2 failed requests (3 replays)
+  a and shop together: ruled out, undoing them fixes 0 of 2 failed requests (3 replays)
+  a and b together: confirmed by replay, undoing them fixes 2 of 2 failed requests (3 replays)
+The cause is a and b together: undoing both fixes every failed request.
+```
+
+Every change in the set is needed: leaving it out, from this set or a larger one, did not fix every failed request. But unblame does not try every set, so another, smaller set may work too. A set counts only if every replay with it undone fixes every failed request and nothing new goes wrong. If the replays of a set do not agree, the search stops and no cause is named.
+
 The last line names the cause:
 
 | Last line | What it means | Exit code |
 | --- | --- | --- |
 | The cause is prices. | Undoing this one change fixes every failed request. | 0 |
 | Undoing any one of these fixes every failed request: ... | More than one change fixes everything on its own. | 0 |
-| No single change fixes every failed request, but undoing all of them together does. ... | The cause needs more than one change undone. | 3 |
+| The cause is a and b together: ... | These changes must all be undone to fix every failed request. | 0 |
 | Undoing all the changes together fixes none of the failed requests either, ... | The requests fail with the old versions too. The cause is not in the list, such as a change of data or of a service without an `old` command. | 3 |
 | No single change fixes every failed request. ... | Undoing all the changes together fixes only some of the failed requests, makes other requests go wrong, or could not be tested. Or there is only one change. | 3 |
 | No change that could be tested fixes every failed request. ... | A change could not be tested, because its old version did not start. It may be the cause. | 3 |
@@ -223,7 +238,7 @@ Commands:
           the config file to give it longer.
   judge   Replay a recording with the change to one service undone at a
           time, and name the change that caused the failures. If none is
-          the cause alone, also undo every change together
+          the cause alone, find the changes that must be undone together
 
 Options:
   -c, --config <file>   The config file [default: unblame.conf]
@@ -318,4 +333,4 @@ What unblame 0.2 can and cannot do:
 - **No calls out of a copy.** The services of a copy reach each other and nothing else. A call to another machine fails at once, so a replay cannot charge a real card. A service that needs another machine to start does not start in a copy. This does not stop calls through a Unix socket, such as the socket of a local database, and it does not stop files.
 - **User namespaces.** The copies need them. If your system does not allow them, unblame stops before any service starts and says why. On Ubuntu 23.10 and later, AppArmor blocks them for normal users. [CONFIG.md](../crates/cli/CONFIG.md#check-that-your-system-allows-it) explains how an administrator can allow them.
 - **Record only test traffic.** A recording holds everything the services send, with any passwords and personal data. Nothing is hidden. Record test traffic, not real customers, and keep recordings private.
-- **One change at a time.** If the failure needs two changes together, unblame says that no single change fixes it, but does not name the pair.
+- **Sets of changes.** If the failure needs more than one change undone, unblame names one set where every change is needed. It does not try every set, so a smaller set may work too. It looks only if undoing all the changes together fixes every failed request.

@@ -46,6 +46,22 @@
 //! be tested, and the failure is stable. When one change fixes every failed
 //! request, no more copies start than for the changes one at a time.
 //!
+//! In the first case, smaller sets of changes are replayed to find the ones
+//! that must be undone together, in [`Report::needed`]:
+//!
+//! 1. If some changes fixed part of the failed requests on their own, those
+//!    changes together. When each change breaks other requests, this finds
+//!    the answer at once.
+//! 2. Then one change at a time is left out. If the rest still fix every
+//!    failed request, the change stays out.
+//!
+//! This is at most one test for each change, so the number of copies is
+//! known before judging starts. Every change in the set found is needed, but
+//! another, smaller set may work too: the search does not try every set. A
+//! set is kept only if every replay with it undone fixes every failed request
+//! and nothing new goes wrong. If the replays of a set do not agree, the
+//! search stops, and no cause is named.
+//!
 //! What the result can and cannot tell:
 //!
 //! - A failure that comes and goes can still give a wrong result if it happens
@@ -149,6 +165,16 @@ pub struct Tested {
     pub not_started: Option<String>,
 }
 
+/// A set of changes undone together, and what the replays say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Set {
+    /// The changes, in the order they were given.
+    pub changes: Vec<String>,
+    /// What the replays say. Its [`Tested::change`] is the names of the
+    /// changes, separated by `, `.
+    pub tested: Tested,
+}
+
 /// The result of [`judge`]. Its text form is made for people to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -170,6 +196,15 @@ pub struct Report {
     /// tested: when one change fixes every failed request, when there is only
     /// one change, or when a result above cannot be trusted.
     pub together: Option<Tested>,
+    /// The smaller sets of changes tested after all of them together, in
+    /// order, while looking for the changes that must be undone together.
+    pub sets: Vec<Set>,
+    /// The changes that must be undone together to fix every failed request,
+    /// in the order they were given. Empty if no such set was found. Undoing
+    /// them together fixed every failed request in every replay, with nothing
+    /// new going wrong. Every change in it was needed: leaving it out, from
+    /// this set or a larger one, did not fix every failed request.
+    pub needed: Vec<String>,
     /// Whether a request in any replay got no reply because a service took
     /// too long. More time may then change the result.
     pub timed_out: bool,
@@ -187,8 +222,15 @@ impl Report {
             .collect()
     }
 
+    /// Whether a cause was named: one change, any one of several changes, or
+    /// a set of changes that must be undone together.
+    #[must_use]
+    pub fn found(&self) -> bool {
+        !self.causes().is_empty() || !self.needed.is_empty()
+    }
+
     /// Whether the replays showed a failure that comes and goes: with nothing
-    /// undone, with one of the changes undone, or with all of them.
+    /// undone, with one of the changes undone, or with several of them.
     #[must_use]
     pub fn unstable(&self) -> bool {
         (self.mismatches > 0 && self.baseline > 1)
@@ -196,21 +238,14 @@ impl Report {
                 .results
                 .iter()
                 .chain(&self.together)
+                .chain(self.sets.iter().map(|set| &set.tested))
                 .any(|tested| tested.unstable)
     }
 
-    /// The last line when no single change fixes every failed request, the
-    /// failure is stable, and every change could be tested.
+    /// The last line when no change or set of changes fixes every failed
+    /// request, the failure is stable, and every change could be tested.
     fn no_single_cause(&self) -> &'static str {
         match &self.together {
-            Some(together)
-                if together.verdict == Verdict::Confirmed
-                    && together.fixed == self.failures
-                    && together.new_problems == 0 =>
-            {
-                "No single change fixes every failed request, but undoing all of them together does. \
-                 The cause needs more than one change undone."
-            }
             Some(together) if together.verdict == Verdict::RuledOut => {
                 "Undoing all the changes together fixes none of the failed requests either, \
                  so none of the listed changes caused them. The cause is not in the list, \
@@ -233,6 +268,8 @@ impl fmt::Display for Report {
             mismatches,
             results,
             together,
+            sets,
+            needed,
             timed_out: _,
         } = self;
         writeln!(f, "{failures} of {requests} recorded requests failed.")?;
@@ -283,6 +320,16 @@ impl fmt::Display for Report {
             }
             .fmt(f)?;
         }
+        for Set { changes, tested } in sets {
+            Line {
+                tested,
+                name: &format!("{} together", list(changes)),
+                them: true,
+                failures: *failures,
+                requests: *requests,
+            }
+            .fmt(f)?;
+        }
         match self.causes()[..] {
             [] if self.unstable() => {
                 f.write_str("No cause is named, because the failure is unstable.")
@@ -290,6 +337,16 @@ impl fmt::Display for Report {
             [] if results.iter().any(|tested| tested.not_started.is_some()) => f.write_str(
                 "No change that could be tested fixes every failed request. \
                  The cause may be a change that could not be tested.",
+            ),
+            [] if !needed.is_empty() => write!(
+                f,
+                "The cause is {} together: undoing {} fixes every failed request.",
+                list(needed),
+                if needed.len() == 2 {
+                    "both"
+                } else {
+                    "all of them"
+                }
             ),
             [] => f.write_str(self.no_single_cause()),
             [cause] => write!(f, "The cause is {cause}."),
@@ -349,6 +406,21 @@ impl fmt::Display for Line<'_> {
     }
 }
 
+/// Names as a list for people: `a`, `a and b`, `a, b and c`.
+fn list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Whether the replays say that undoing a change, or a set of changes, fixes
+/// every failed request in every replay, with nothing new going wrong.
+fn fixes_all(tested: &Tested, failures: usize) -> bool {
+    tested.verdict == Verdict::Confirmed && tested.fixed == failures && tested.new_problems == 0
+}
+
 /// A number of replays, as text.
 struct Replays(usize);
 
@@ -364,7 +436,8 @@ impl fmt::Display for Replays {
 /// Replays the requests to `service` `times` times with nothing undone, then
 /// `times` times for each change with only that change undone. If no single
 /// change fixes every failed request, it replays `times` times more with
-/// every change undone together. The module docs say when.
+/// every change undone together, and then with smaller sets of changes. The
+/// module docs say when.
 ///
 /// `start` starts a fresh copy of the services, with the changes it gets
 /// undone. With none, nothing is undone. It returns the address customers
@@ -482,12 +555,30 @@ pub fn judge_with_timeout<C: fmt::Display, Running>(
         && !results
             .iter()
             .any(|tested| tested.verdict == Verdict::Confirmed && tested.fixed == failures);
+    // Replays with the changes at these places in `changes` undone together.
+    let mut test_set = |places: &[usize]| {
+        let undone: Vec<&C> = places.iter().map(|&place| &changes[place]).collect();
+        let names: Vec<String> = undone.iter().map(ToString::to_string).collect();
+        let tested = test(names.join(", "), &undone)?;
+        Ok::<_, io::Error>(Set {
+            changes: names,
+            tested,
+        })
+    };
+    let all: Vec<usize> = (0..changes.len()).collect();
     let together = if stuck {
-        let all: Vec<&C> = changes.iter().collect();
-        let names: Vec<String> = changes.iter().map(ToString::to_string).collect();
-        Some(test(names.join(", "), &all)?)
+        Some(test_set(&all)?.tested)
     } else {
         None
+    };
+
+    let (sets, needed) = if together
+        .as_ref()
+        .is_some_and(|together| fixes_all(together, failures))
+    {
+        search(&results, failures, test_set)?
+    } else {
+        (Vec::new(), Vec::new())
     };
     Ok(Report {
         requests: replies.len(),
@@ -496,8 +587,68 @@ pub fn judge_with_timeout<C: fmt::Display, Running>(
         mismatches,
         results,
         together,
+        sets,
+        needed,
         timed_out,
     })
+}
+
+/// Looks for the changes that must be undone together, after undoing all of
+/// them fixed every failed request and no single one did. `results` has the
+/// result of each change alone. `test_set` replays with the changes at the
+/// given places undone together. Returns the sets tested, and the names of
+/// the changes needed, or none if a set was unstable.
+///
+/// Every set that is kept fixes every failed request, so the last one kept
+/// is confirmed by replay.
+fn search(
+    results: &[Tested],
+    failures: usize,
+    mut test_set: impl FnMut(&[usize]) -> io::Result<Set>,
+) -> io::Result<(Vec<Set>, Vec<String>)> {
+    let mut sets = Vec::new();
+    let mut kept: Vec<usize> = (0..results.len()).collect();
+    let mut stable = true;
+    // First the changes that fixed some failed requests on their own,
+    // together. If each one breaks other requests, that is the answer.
+    let some: Vec<usize> = (0..results.len())
+        .filter(|&place| results[place].verdict == Verdict::Confirmed)
+        .collect();
+    if some.len() > 1 && some.len() < results.len() {
+        let set = test_set(&some)?;
+        stable = !set.tested.unstable;
+        if fixes_all(&set.tested, failures) {
+            kept = some;
+        }
+        sets.push(set);
+    }
+    // Then leave out one change at a time, and keep it out if the rest still
+    // fix every failed request. A set of one was tested already, and none of
+    // them fixes every failed request.
+    let mut place = 0;
+    while stable && place < kept.len() {
+        if kept.len() > 2 {
+            let mut rest = kept.clone();
+            rest.remove(place);
+            let set = test_set(&rest)?;
+            stable = !set.tested.unstable;
+            let fixed = fixes_all(&set.tested, failures);
+            sets.push(set);
+            if fixed {
+                kept = rest;
+                continue;
+            }
+        }
+        place += 1;
+    }
+    let needed = if stable {
+        kept.iter()
+            .map(|&place| results[place].change.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((sets, needed))
 }
 
 /// What one replay with a change undone shows about one request.

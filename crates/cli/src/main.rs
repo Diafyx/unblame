@@ -64,7 +64,7 @@ Commands:
           the config file to give it longer.
   judge   Replay a recording with the change to one service undone at a
           time, and name the change that caused the failures. If none is
-          the cause alone, also undo every change together
+          the cause alone, find the changes that must be undone together
 
 Options:
   -c, --config <file>   The config file [default: unblame.conf]

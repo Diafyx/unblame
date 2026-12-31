@@ -59,7 +59,7 @@ Version 0.2 finds the cause of a failure in your own HTTP services on one Linux 
 - It needs Linux, and a system that lets normal users make user namespaces.
 - It reads plain HTTP only, not HTTPS, and only between the services in the config file. A service that does not speak HTTP, such as a database, can run with `http = no`, but its traffic is not recorded.
 - A service that sends nothing for 5 seconds counts as failed, unless `timeout` in the config file gives it longer. Streams, such as server-sent events, are not supported.
-- It undoes one change at a time, so it cannot name two changes that break things only together.
+- When the failure needs more than one change undone, it names one set where every change is needed, but not always the smallest set.
 - A recording holds everything the services send, and nothing is hidden yet. Record test traffic, not real customers.
 
 Work is tracked in the [milestones](https://github.com/Diafyx/unblame/milestones).

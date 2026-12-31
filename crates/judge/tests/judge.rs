@@ -60,19 +60,36 @@ fn service(statuses: &'static [u16]) -> io::Result<SocketAddr> {
 }
 
 /// Judges three changes. `nothing` has the statuses with nothing undone, and
-/// `undone` has those with each of the changes undone. With all of them
+/// `undone` has those with each of the changes undone. With several of them
 /// undone together, the statuses are those with nothing undone.
 fn report(recorded: &[u16], nothing: &'static [u16], undone: [&'static [u16]; 3]) -> Report {
     report_together(recorded, nothing, undone, nothing)
 }
 
 /// Like [`report`], with `together` as the statuses with all three changes
-/// undone together.
+/// undone together. With two of them, they are those with nothing undone.
 fn report_together(
     recorded: &[u16],
     nothing: &'static [u16],
     undone: [&'static [u16]; 3],
     together: &'static [u16],
+) -> Report {
+    report_sets(recorded, nothing, undone, move |changes| {
+        if changes.len() == CHANGES.len() {
+            together
+        } else {
+            nothing
+        }
+    })
+}
+
+/// Like [`report`], with `set` giving the statuses from the changes undone
+/// together.
+fn report_sets(
+    recorded: &[u16],
+    nothing: &'static [u16],
+    undone: [&'static [u16]; 3],
+    set: impl Fn(&[&str]) -> &'static [u16],
 ) -> Report {
     judge(
         &recording(recorded),
@@ -83,10 +100,7 @@ fn report_together(
             let statuses = match changes {
                 [] => nothing,
                 [change] => undone[CHANGES.iter().position(|name| name == *change).unwrap()],
-                _ => {
-                    assert_eq!(changes, CHANGES.each_ref());
-                    together
-                }
+                _ => set(&changes.iter().map(|change| **change).collect::<Vec<_>>()),
             };
             Ok((service(statuses)?, ()))
         },
@@ -163,15 +177,30 @@ A change can be tested only if every replay with nothing undone matches the reco
 }
 
 #[test]
-fn a_change_that_fixes_only_some_failures_is_not_the_whole_cause() {
+fn changes_that_each_break_other_requests_are_named_together() {
+    // Stock breaks the first request, and payment the other two.
     let same: &[u16] = &[502, 502, 502];
     let undone: [&'static [u16]; 3] = [same, &[200, 502, 502], &[502, 200, 200]];
-    let report = report_together(same, same, undone, &[200, 200, 200]);
+    let report = report_sets(same, same, undone, |changes| {
+        let stock = changes.contains(&"stock");
+        let payment = changes.contains(&"payment");
+        match (stock, payment) {
+            (true, true) => &[200, 200, 200],
+            (true, false) => &[200, 502, 502],
+            (false, true) => &[502, 200, 200],
+            (false, false) => &[502, 502, 502],
+        }
+    });
     assert_eq!(
         results(&report),
         [(RuledOut, 0, 0), (Confirmed, 1, 0), (Confirmed, 2, 0)]
     );
     assert_eq!(report.causes(), [""; 0]);
+    assert_eq!(report.needed, ["stock", "payment"]);
+    assert!(report.found());
+    // The changes that fixed part of it on their own are tried first, so
+    // one set is enough.
+    assert_eq!(report.sets.len(), 1);
     assert_eq!(
         report.to_string(),
         "\
@@ -181,17 +210,23 @@ With nothing undone, the same requests fail again (3 replays).
   stock: confirmed by replay, undoing it fixes 1 of 3 failed requests (3 replays)
   payment: confirmed by replay, undoing it fixes 2 of 3 failed requests (3 replays)
   all changes together: confirmed by replay, undoing them fixes 3 of 3 failed requests (3 replays)
-No single change fixes every failed request, but undoing all of them together does. \
-The cause needs more than one change undone."
+  stock and payment together: confirmed by replay, undoing them fixes 3 of 3 failed requests (3 replays)
+The cause is stock and payment together: undoing both fixes every failed request."
     );
 }
 
 #[test]
-fn the_report_says_when_no_single_change_fixes_the_failure() {
+fn changes_that_each_break_the_same_requests_are_named_together() {
     // Shop and payment each break the request on their own, so undoing only
     // one of them fixes nothing.
     let same: &[u16] = &[200, 502];
-    let report = report_together(same, same, [same; 3], &[200, 200]);
+    let report = report_sets(same, same, [same; 3], |changes| {
+        if changes.contains(&"shop") && changes.contains(&"payment") {
+            &[200, 200]
+        } else {
+            same
+        }
+    });
     assert_eq!(results(&report), [(RuledOut, 0, 0); 3]);
     assert_eq!(report.causes(), [""; 0]);
     let together = report.together.as_ref().unwrap();
@@ -204,13 +239,21 @@ fn the_report_says_when_no_single_change_fixes_the_failure() {
         (together.replays, together.unstable),
         (DEFAULT_TIMES, false)
     );
+    // Leaving out shop breaks it again, leaving out stock does not, and a
+    // set of one is never tried again.
+    let sets: Vec<_> = report.sets.iter().map(|set| set.changes.clone()).collect();
+    assert_eq!(sets, [["stock", "payment"], ["shop", "payment"]]);
+    assert_eq!(report.sets[1].tested.change, "shop, payment");
+    assert_eq!(report.needed, ["shop", "payment"]);
+    assert!(report.found());
     assert!(!report.unstable());
     let text = report.to_string();
     assert!(
         text.ends_with(
             "\n  all changes together: confirmed by replay, undoing them fixes 1 of 1 failed requests (3 replays)\n\
-             No single change fixes every failed request, but undoing all of them together does. \
-             The cause needs more than one change undone."
+             \x20 stock and payment together: ruled out, undoing them fixes 0 of 1 failed requests (3 replays)\n\
+             \x20 shop and payment together: confirmed by replay, undoing them fixes 1 of 1 failed requests (3 replays)\n\
+             The cause is shop and payment together: undoing both fixes every failed request."
         ),
         "{text}"
     );
@@ -874,4 +917,103 @@ fn a_copy_with_all_changes_undone_that_does_not_start_names_no_cause() {
         ),
         "{text}"
     );
+}
+
+/// Judges four changes of which `b` and `d` must be undone together, and
+/// returns the report and the changes undone in each copy. `start` can
+/// replace a copy: given the changes undone, it returns `None` to start the
+/// usual one.
+fn four(
+    start: impl Fn(&[&str], usize) -> Option<io::Result<u16>>,
+) -> (Report, Vec<Vec<&'static str>>) {
+    const FOUR: [&str; 4] = ["a", "b", "c", "d"];
+    let copies = RefCell::new(Vec::<Vec<&'static str>>::new());
+    let report = judge(&recording(&[502]), "shop", &FOUR, 1, |changes| {
+        let changes: Vec<&'static str> = changes.iter().map(|change| **change).collect();
+        let nth = copies
+            .borrow()
+            .iter()
+            .filter(|copy| **copy == changes)
+            .count();
+        copies.borrow_mut().push(changes.clone());
+        let usual = if changes.contains(&"b") && changes.contains(&"d") {
+            200
+        } else {
+            502
+        };
+        let status = start(&changes, nth).unwrap_or(Ok(usual))?;
+        Ok((serve(move |_| status)?, ()))
+    })
+    .unwrap();
+    (report, copies.into_inner())
+}
+
+#[test]
+fn of_four_changes_the_two_that_are_needed_are_named() {
+    let (report, copies) = four(|_, _| None);
+    assert_eq!(report.needed, ["b", "d"]);
+    assert!(report.found());
+    let sets: Vec<_> = report.sets.iter().map(|set| set.changes.clone()).collect();
+    assert_eq!(sets, [vec!["b", "c", "d"], vec!["c", "d"], vec!["b", "d"],]);
+    // Nothing undone, each change alone, all together, then at most one set
+    // for each change.
+    assert_eq!(copies.len(), 1 + 4 + 1 + 3);
+    assert!(copies.len() <= 1 + 4 + 1 + 4);
+    assert!(report.to_string().ends_with(
+        "\n  b, c and d together: confirmed by replay, undoing them fixes 1 of 1 failed requests (1 replay)\n\
+         \x20 c and d together: ruled out, undoing them fixes 0 of 1 failed requests (1 replay)\n\
+         \x20 b and d together: confirmed by replay, undoing them fixes 1 of 1 failed requests (1 replay)\n\
+         The cause is b and d together: undoing both fixes every failed request."
+    ));
+}
+
+#[test]
+fn the_search_stops_when_the_replays_of_a_set_do_not_agree() {
+    // With 2 replays, the first set fixes the failure only the first time.
+    const THREE: [&str; 3] = ["a", "b", "c"];
+    let copies = RefCell::new(Vec::<Vec<&'static str>>::new());
+    let report = judge(&recording(&[502]), "shop", &THREE, 2, |changes| {
+        let changes: Vec<&'static str> = changes.iter().map(|change| **change).collect();
+        let nth = copies
+            .borrow()
+            .iter()
+            .filter(|copy| **copy == changes)
+            .count();
+        copies.borrow_mut().push(changes.clone());
+        let status = match changes.len() {
+            3 => 200,
+            2 if nth == 0 => 200,
+            _ => 502,
+        };
+        Ok((serve(move |_| status)?, ()))
+    })
+    .unwrap();
+    assert_eq!(report.sets.len(), 1);
+    assert!(report.sets[0].tested.unstable);
+    assert_eq!(report.needed, [""; 0]);
+    assert!(!report.found());
+    assert!(report.unstable());
+    assert!(report.to_string().ends_with(
+        "\n  b and c together: cannot tell, the replays do not agree, so the failure is unstable (2 replays)\n\
+         No cause is named, because the failure is unstable."
+    ));
+}
+
+#[test]
+fn a_change_whose_set_does_not_start_is_kept() {
+    // Without a, the copy does not start, so a stays in the set.
+    let (report, _) = four(|changes, _| {
+        (changes.len() > 1 && changes.len() < 4 && !changes.contains(&"a"))
+            .then(|| Err(io::Error::other("b v1 needs a v1")))
+    });
+    assert_eq!(report.sets[0].changes, ["b", "c", "d"]);
+    assert_eq!(report.sets[0].tested.verdict, CannotTell);
+    assert_eq!(
+        report.sets[0].tested.not_started.as_deref(),
+        Some("b v1 needs a v1")
+    );
+    assert_eq!(report.needed, ["a", "b", "d"]);
+    assert!(report.to_string().contains(
+        "\n  b, c and d together: cannot tell, because a copy with them undone did not start: b v1 needs a v1\n"
+    ));
 }

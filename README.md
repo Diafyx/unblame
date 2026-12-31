@@ -40,7 +40,7 @@ The [user guide](docs/guide.md) explains how to build unblame, every command and
 
 ## Download
 
-The [releases page](https://github.com/Diafyx/unblame/releases) has the `unblame` program for x86_64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04. It needs no Rust. To download the latest release, check it and run it:
+The [releases page](https://github.com/Diafyx/unblame/releases) has the `unblame` program for x86_64 Linux. It carries its own C library, so it does not depend on the one of the system. It needs no Rust. To download the latest release, check it and run it:
 
 ```sh
 curl -LO https://github.com/Diafyx/unblame/releases/latest/download/unblame-x86_64-linux.tar.gz

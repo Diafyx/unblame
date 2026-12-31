@@ -33,8 +33,8 @@ env:
 jobs:
   build:
     name: build
-    # The program needs the C library (glibc) of the system it is built on,
-    # or a newer one. Ubuntu 24.04 has glibc 2.39.
+    # The program carries its own C library (musl), so the system it is built
+    # on does not limit where it runs.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -47,6 +47,9 @@ jobs:
       # that rust-toolchain.toml names, with its components.
       - name: Install Rust
         run: rustup toolchain install
+      # The target of the release program, for the toolchain above.
+      - name: Add the musl target
+        run: rustup target add x86_64-unknown-linux-musl
       # For a tag, xtask stops before building if the tag is not `v` plus the
       # version in Cargo.toml. The files in the archive get the time of the
       # commit, so the same commit gives the same archive.

@@ -185,7 +185,7 @@ fn a_service_that_does_not_answer_is_recorded() {
     // The caller learns the reason too.
     assert_eq!(
         reply.body_text().unwrap(),
-        format!("the service did not answer: {reason}")
+        format!("unblame could not pass on a reply from the service: {reason}")
     );
     assert!(!unblame_record::timed_out(&Err(reason)));
 }
@@ -256,6 +256,13 @@ fn a_stream_of_events_is_refused_with_a_reason() {
             .contains("streams are not supported"),
         "{reply:?}"
     );
+    assert!(
+        reply
+            .body_text()
+            .unwrap()
+            .starts_with("unblame could not pass on a reply from the service: "),
+        "{reply:?}"
+    );
     recorder.finish().unwrap();
     let reason = load(&path).unwrap()[0].reply.clone().unwrap_err();
     assert!(reason.contains("streams are not supported"), "{reason}");
@@ -321,6 +328,11 @@ fn a_body_over_16_mib_is_refused_with_its_limit_and_recorded() {
     let watched = recorder.watch("big", service).unwrap();
     let reply = send(watched, &Request::new("GET", "/")).unwrap();
     assert_eq!(reply.status, 502);
+    // The service did answer, so the body must not say that it did not.
+    assert_eq!(
+        reply.body_text(),
+        Some("unblame could not pass on a reply from the service: the body is larger than 16 MiB")
+    );
     assert_eq!(recorder.finish().unwrap(), 1);
     let exchanges = load(&path).unwrap();
     assert_eq!(

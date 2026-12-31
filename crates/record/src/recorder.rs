@@ -15,6 +15,10 @@ use unblame_http::{Budget, Hold, Request, Response, Settings};
 /// [`Recorder`] may take together: 1 GiB.
 pub const MAX_MEMORY: usize = 1024 * 1024 * 1024;
 
+/// The start of the body of a `502 Bad Gateway` from a recorder. The reason
+/// follows it.
+const BAD_GATEWAY: &str = "unblame could not pass on a reply from the service: ";
+
 /// Records the traffic of one or more services to one file.
 ///
 /// Passing the traffic on always comes first. If the file cannot be written,
@@ -81,9 +85,11 @@ impl Recorder {
     /// Starts recording one service. Returns a new local address: callers use
     /// it instead of `address`, and every request is passed on to `address`.
     ///
-    /// A caller gets the service's own reply. If the service gives none, the
-    /// caller gets `502 Bad Gateway` with the reason in the body, and the
-    /// reason is recorded. [`crate::reason`] makes it.
+    /// A caller gets the service's own reply. If the service gives none, or
+    /// one that cannot be passed on, such as one over the size limit, the
+    /// caller gets `502 Bad Gateway`. Its body is "unblame could not pass on a
+    /// reply from the service: " and the reason, and the reason is recorded.
+    /// [`crate::reason`] makes it.
     ///
     /// The new address works until the program ends, even after
     /// [`Recorder::finish`].
@@ -188,9 +194,12 @@ impl Log {
         let mut output = self.output();
         output.write(format::exchange_record(&exchange));
         drop(output);
-        exchange.reply.unwrap_or_else(|reason| {
-            Response::new(502, format!("the service did not answer: {reason}"))
-        })
+        // The service may have answered, with a reply that cannot be passed
+        // on, such as one that is too large. So the body does not say that it
+        // gave none.
+        exchange
+            .reply
+            .unwrap_or_else(|reason| Response::new(502, format!("{BAD_GATEWAY}{reason}")))
     }
 
     fn tick(&self) -> u64 {
@@ -300,6 +309,14 @@ mod tests {
         assert_eq!((reply.status, reply.body_text()), (503, Some(reason)));
         let reply = send(large, &Request::new("GET", "/large"));
         assert_eq!(reply.status, 502);
+        // large did answer, so the body must not say that it did not.
+        assert_eq!(
+            reply.body_text(),
+            Some(
+                "unblame could not pass on a reply from the service: \
+                 the messages under way would need more than 1 MiB of memory"
+            )
+        );
         // Below the limit, nothing changes.
         let reply = send(echo, &Request::post("/small", "small"));
         assert_eq!(reply, Response::new(200, "small"));

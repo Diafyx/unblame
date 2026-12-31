@@ -173,13 +173,17 @@ Then there is one line for each change:
 
 A failed request that is now refused, with a status like 404, does not count as fixed, because it may never reach the part that fails.
 
+If no single change fixes every failed request, unblame replays once more with all the changes undone together, and the report has one more line, `all changes together: ...`. This tells two cases apart. If undoing them all fixes every failed request, the cause is among the changes, but more than one of them must be undone: for example, two changes that each break the same requests on their own. If it fixes nothing, the requests fail with the old version of every service too, so none of the changes caused them. This replay runs only when there is more than one change, every change could be tested, and the failure is stable. When one change is the cause, there are no extra copies.
+
 The last line names the cause:
 
 | Last line | What it means | Exit code |
 | --- | --- | --- |
 | The cause is prices. | Undoing this one change fixes every failed request. | 0 |
 | Undoing any one of these fixes every failed request: ... | More than one change fixes everything on its own. | 0 |
-| No single change fixes every failed request. ... | Two changes may cause the failure together, or the cause is not in the list, such as a change of data or of a service without an `old` command. | 3 |
+| No single change fixes every failed request, but undoing all of them together does. ... | The cause needs more than one change undone. | 3 |
+| Undoing all the changes together fixes none of the failed requests either, ... | The requests fail with the old versions too. The cause is not in the list, such as a change of data or of a service without an `old` command. | 3 |
+| No single change fixes every failed request. ... | Undoing all the changes together fixes only some of the failed requests, makes other requests go wrong, or could not be tested. Or there is only one change. | 3 |
 | No change that could be tested fixes every failed request. ... | A change could not be tested, because its old version did not start. It may be the cause. | 3 |
 | No cause is named, because the failure is unstable. | The replays do not agree with each other. | 3 |
 
@@ -218,7 +222,8 @@ Commands:
           sends nothing for 5 seconds counts as failed. Set `timeout` in
           the config file to give it longer.
   judge   Replay a recording with the change to one service undone at a
-          time, and name the change that caused the failures
+          time, and name the change that caused the failures. If none is
+          the cause alone, also undo every change together
 
 Options:
   -c, --config <file>   The config file [default: unblame.conf]

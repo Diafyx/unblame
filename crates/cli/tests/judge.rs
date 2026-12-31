@@ -301,6 +301,38 @@ fn nothing_is_tested_if_the_first_replay_does_not_match_the_recording() {
 }
 
 #[test]
+fn judge_says_when_none_of_the_changes_is_the_cause() {
+    let test = Test::new("not-listed");
+    let recording = test.record();
+    // Payment's old version is its new one too, so the update that broke the
+    // orders is not a change that unblame can undo.
+    let config = test.config(
+        "no-cause.conf",
+        &demo_conf().replace(
+            "old = unblame-demo payment v1",
+            "old = unblame-demo payment v2",
+        ),
+    );
+    let run = test.unblame(&["judge", "--config", &config, recording]);
+    run.assert(
+        3,
+        &[
+            "  stock: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)\n\
+             \x20 payment: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)\n\
+             \x20 shop: ruled out, undoing it fixes 0 of 2 failed requests (3 replays)\n\
+             \x20 all changes together: ruled out, undoing them fixes 0 of 2 failed requests (3 replays)\n\
+             Undoing all the changes together fixes none of the failed requests either, \
+             so none of the listed changes caused them.",
+        ],
+        &["Copy 13: the old versions of stock, payment and shop\n"],
+    );
+    // 3 copies with nothing undone, 3 for each change, and 3 with all of them.
+    let stderr = run.stderr();
+    assert_eq!(stderr.lines().count(), 15, "{stderr}");
+    test.assert_clean();
+}
+
+#[test]
 fn a_change_whose_old_version_does_not_start_cannot_be_told() {
     let test = Test::new("old-fails");
     let recording = test.record();

@@ -216,4 +216,4 @@ A release is the program for x86_64 Linux, built by the [release workflow](.gith
 
 Never move or reuse a published tag. A fix is a new patch release.
 
-`cargo xtask dist` builds the same files on any x86_64 Linux machine, in `target/dist`. With `RELEASE_TAG=v0.1.0` set, it checks the tag first, as the workflow does.
+`cargo xtask dist` builds the same files on any x86_64 Linux machine, in `target/dist`. It builds for the Rust target `x86_64-unknown-linux-musl`, so that the program runs on any x86_64 Linux. Add the target once with `rustup target add x86_64-unknown-linux-musl`. With `RELEASE_TAG=v0.1.0` set, it checks the tag first, as the workflow does.

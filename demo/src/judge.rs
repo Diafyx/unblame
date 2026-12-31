@@ -24,7 +24,7 @@ pub fn run(recording: &Path) -> Result<(), Box<dyn Error>> {
     let times = unblame_judge::DEFAULT_TIMES;
     let report = unblame_judge::judge(&exchanges, "shop", &updates, times, |undone| {
         let mut versions = Versions::all(Version::V2);
-        if let Some(Update(service)) = undone {
+        for Update(service) in undone {
             versions
                 .change(&format!("{service}=v1"))
                 .map_err(io::Error::other)?;

@@ -5,6 +5,11 @@
 //! With `RELEASE_TAG` set, as the workflow does for a version tag, it stops
 //! before building if the tag is not `v` plus the version in `Cargo.toml`.
 //! The files go to `dist/` in the target folder.
+//!
+//! The program is built for the Rust target `x86_64-unknown-linux-musl`,
+//! which links the C library musl into it. So it needs no C library on the
+//! system, and runs on any `x86_64` Linux. Before it is packed, the build is
+//! checked: it must not need a dynamic loader.
 
 use std::env;
 use std::fs;
@@ -14,6 +19,10 @@ use std::process::Command;
 /// The name of the archive, and of the folder inside it. It has no version
 /// number, so that a link to the latest release always works.
 const ARCHIVE: &str = "unblame-x86_64-linux";
+
+/// The Rust target of the release program. Add it with
+/// `rustup target add x86_64-unknown-linux-musl`.
+const TARGET: &str = "x86_64-unknown-linux-musl";
 
 /// The file with the checksum of the archive, in the format of `sha256sum`.
 const CHECKSUMS: &str = "SHA256SUMS";
@@ -39,13 +48,23 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
     let notes = release_notes(&crate::read_text(&root.join("CHANGELOG.md"))?, &version)?;
 
+    check_target(root)?;
     crate::cargo(
         root,
-        &["build", "--release", "--locked", "--package", "unblame"],
+        &[
+            "build",
+            "--release",
+            "--locked",
+            "--package",
+            "unblame",
+            "--target",
+            TARGET,
+        ],
         &[],
     )?;
     let target = target_dir(root);
-    let program = target.join("release").join("unblame");
+    let program = target.join(TARGET).join("release").join("unblame");
+    check_static(&program)?;
     check_program(root, &program, &version)?;
 
     let dist = target.join("dist");
@@ -154,6 +173,67 @@ fn target_dir(root: &Path) -> PathBuf {
         Some(dir) => root.join(dir),
         None => root.join("target"),
     }
+}
+
+/// Stops before building if the Rust target of the release is missing, with
+/// the command that adds it. Cargo's own error would not say how.
+fn check_target(root: &Path) -> Result<(), String> {
+    let output = crate::output(root, "rustc", &["--print", "sysroot"], None)?;
+    let sysroot = String::from_utf8_lossy(&output.stdout);
+    let library = Path::new(sysroot.trim()).join("lib/rustlib").join(TARGET);
+    if output.status.success() && library.is_dir() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the release is built for the Rust target {TARGET}, which is not installed. \
+             Add it with `rustup target add {TARGET}`."
+        ))
+    }
+}
+
+/// Stops if the built program needs a dynamic loader, such as the one of
+/// glibc. Such a program runs only on systems with the right C library.
+fn check_static(program: &Path) -> Result<(), String> {
+    let elf = fs::read(program)
+        .map_err(|error| format!("could not read {}: {error}", program.display()))?;
+    if needs_loader(&elf)? {
+        Err(format!(
+            "{} needs a dynamic loader, so it would not run on every Linux",
+            program.display()
+        ))
+    } else {
+        println!("The program needs no dynamic loader.");
+        Ok(())
+    }
+}
+
+/// Whether a 64-bit little-endian ELF file names a dynamic loader: whether
+/// one of its program headers has the type `PT_INTERP`.
+fn needs_loader(elf: &[u8]) -> Result<bool, String> {
+    const PT_INTERP: usize = 3;
+    let not_elf = || "the program is not a 64-bit little-endian ELF file".to_owned();
+    let bytes = |at: usize, size: usize| elf.get(at..at + size).ok_or_else(not_elf);
+    if bytes(0, 6)? != b"\x7fELF\x02\x01" {
+        return Err(not_elf());
+    }
+    let number = |at: usize, size: usize| {
+        let mut word = [0; 8];
+        word[..size].copy_from_slice(bytes(at, size)?);
+        usize::try_from(u64::from_le_bytes(word)).map_err(|_| not_elf())
+    };
+    // From the ELF header: where the program headers start, how large each
+    // one is and how many there are.
+    let (start, size, count) = (number(0x20, 8)?, number(0x36, 2)?, number(0x38, 2)?);
+    for header in 0..count {
+        let at = header
+            .checked_mul(size)
+            .and_then(|offset| offset.checked_add(start))
+            .ok_or_else(not_elf)?;
+        if number(at, 4)? == PT_INTERP {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Runs the built program, so that a broken build is never released.
@@ -306,6 +386,62 @@ version = "9.9.9"
         // `## [0.1.0]` must not match the section of 0.1.0-rc.1 or 0.1.01.
         let close = "## [0.1.01] - 2027-01-01\n\n- Wrong.\n";
         assert!(release_notes(close, "0.1.0").is_err());
+    }
+
+    /// A 64-bit ELF header with program headers of these types, 56 bytes
+    /// each, right after it.
+    fn elf(types: &[u32]) -> Vec<u8> {
+        let mut elf = vec![0; 64];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        elf[0x20..0x28].copy_from_slice(&64_u64.to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&56_u16.to_le_bytes());
+        elf[0x38..0x3a].copy_from_slice(&u16::try_from(types.len()).unwrap().to_le_bytes());
+        for kind in types {
+            let mut header = vec![0; 56];
+            header[..4].copy_from_slice(&kind.to_le_bytes());
+            elf.extend(header);
+        }
+        elf
+    }
+
+    #[test]
+    fn a_program_with_an_interpreter_needs_a_loader() {
+        // 1 is PT_LOAD, 2 is PT_DYNAMIC and 3 is PT_INTERP. A static program
+        // made as a PIE has PT_DYNAMIC too, but no PT_INTERP.
+        assert!(!needs_loader(&elf(&[1, 1, 2])).unwrap());
+        assert!(needs_loader(&elf(&[1, 3, 2])).unwrap());
+        assert!(!needs_loader(&elf(&[])).unwrap());
+    }
+
+    #[test]
+    fn a_file_that_is_not_elf_is_an_error() {
+        for file in [
+            Vec::new(),
+            b"#!/bin/sh\n".to_vec(),
+            elf(&[3])[..40].to_vec(),
+        ] {
+            let error = needs_loader(&file).unwrap_err();
+            assert!(
+                error.contains("not a 64-bit little-endian ELF file"),
+                "{error}"
+            );
+        }
+        // A 32-bit ELF file.
+        let mut elf32 = elf(&[]);
+        elf32[4] = 1;
+        assert!(needs_loader(&elf32).is_err());
+        // Program headers that end past the end of the file.
+        let mut cut = elf(&[1, 1]);
+        cut.truncate(64 + 56 + 2);
+        assert!(needs_loader(&cut).is_err());
+    }
+
+    /// The test program itself is built for glibc, so it needs its loader.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_program_built_for_glibc_needs_a_loader() {
+        let program = fs::read(env::current_exe().unwrap()).unwrap();
+        assert!(needs_loader(&program).unwrap());
     }
 
     #[test]

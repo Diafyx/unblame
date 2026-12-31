@@ -3,7 +3,8 @@
 //!
 //! Every replay gets a fresh copy of every service. In a copy, at most one
 //! service runs its old version. The others run their new one, as in the
-//! recording.
+//! recording. Only if no single change is the cause, the last copies run the
+//! old version of every service that has one.
 
 use crate::check;
 use crate::config::{Command, Config, Service};
@@ -124,17 +125,24 @@ fn run(judging: &Judging) -> Result<bool, String> {
         &changes,
         judging.replays,
         config.timeout,
-        |undone: Option<&&str>| {
+        |undone: &[&&str]| {
             copies += 1;
-            let what = undone.map_or_else(
-                || "the new version of every service".to_owned(),
-                |service| format!("the old version of {service}"),
-            );
+            let undone: Vec<&str> = undone.iter().map(|service| **service).collect();
+            let what = match undone[..] {
+                [] => "the new version of every service".to_owned(),
+                [service] => format!("the old version of {service}"),
+                _ => format!("the old versions of {}", list(&undone)),
+            };
             tell(format_args!("Copy {copies}: {what}"));
-            start(&config, undone.copied(), &guard).map_err(|error| {
-                if undone.is_some() {
+            start(&config, &undone, &guard).map_err(|error| {
+                let untested = match undone[..] {
+                    [] => None,
+                    [_] => Some("that change cannot be tested"),
+                    _ => Some("they cannot be tested together"),
+                };
+                if let Some(untested) = untested {
                     tell(format_args!(
-                        "  It did not start, so that change cannot be tested: {}",
+                        "  It did not start, so {untested}: {}",
                         error.replace('\n', "\n  ")
                     ));
                 }
@@ -154,11 +162,12 @@ fn run(judging: &Judging) -> Result<bool, String> {
     Ok(!report.causes().is_empty())
 }
 
-/// Starts a copy with `undone` on its old version, and the other services on
-/// their new one. Returns the address of the entry, and the copy.
+/// Starts a copy with the services in `undone` on their old version, and
+/// the other services on their new one. Returns the address of the entry,
+/// and the copy.
 fn start<'g>(
     config: &Config,
-    undone: Option<&str>,
+    undone: &[&str],
     guard: &'g Guard,
 ) -> Result<(std::net::SocketAddr, Copy<'g>), String> {
     let mut entry = None;
@@ -172,12 +181,21 @@ fn start<'g>(
     Ok((entry, copy))
 }
 
-/// Picks the old version of `undone`, and the new version of every other
-/// service.
-fn versions(undone: Option<&str>) -> impl Fn(&Service) -> &Command + '_ {
+/// Picks the old version of the services in `undone`, and the new version
+/// of every other service.
+fn versions<'u>(undone: &'u [&str]) -> impl Fn(&Service) -> &Command + 'u {
     move |service| match &service.old {
-        Some(old) if undone == Some(service.name.as_str()) => old,
+        Some(old) if undone.contains(&service.name.as_str()) => old,
         _ => &service.new,
+    }
+}
+
+/// Names as a list for people: `a`, `a and b`, `a, b and c`.
+fn list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 

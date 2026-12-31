@@ -63,7 +63,8 @@ Commands:
           sends nothing for 5 seconds counts as failed. Set `timeout` in
           the config file to give it longer.
   judge   Replay a recording with the change to one service undone at a
-          time, and name the change that caused the failures
+          time, and name the change that caused the failures. If none is
+          the cause alone, also undo every change together
 
 Options:
   -c, --config <file>   The config file [default: unblame.conf]

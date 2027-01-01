@@ -54,7 +54,7 @@ With the [GitHub CLI](https://cli.github.com), `gh attestation verify unblame-x8
 
 ## Status
 
-Version 0.2 finds the cause of a failure in your own HTTP services on one Linux machine. It is early work: expect changes. What it cannot do yet:
+Version 0.3 finds the cause of a failure in your own HTTP services on one Linux machine. It is early work: expect changes. What it cannot do yet:
 
 - It needs Linux, and a system that lets normal users make user namespaces.
 - It reads plain HTTP only, not HTTPS, and only between the services in the config file. A service that does not speak HTTP, such as a database, can run with `http = no`, but its traffic is not recorded.

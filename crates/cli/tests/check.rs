@@ -331,13 +331,14 @@ fn the_printed_address_leads_into_the_copy() {
             break rest.split(' ').next().unwrap().to_owned();
         }
     };
-    // The demo's stock service answers like a web server, and closes.
+    // The demo's stock service answers like a web server, and closes when
+    // asked to.
     let mut stream = TcpStream::connect(&address).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     stream
-        .write_all(b"GET /stock HTTP/1.1\r\nhost: a\r\n\r\n")
+        .write_all(b"GET /stock HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n")
         .unwrap();
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();

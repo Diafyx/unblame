@@ -91,6 +91,10 @@ impl Recorder {
     /// reply from the service: " and the reason, and the reason is recorded.
     /// [`crate::reason`] makes it.
     ///
+    /// A caller may send many requests on one connection, one after another.
+    /// Each one is passed on over a new connection to the service, and is
+    /// recorded as an exchange of its own, in the order they came.
+    ///
     /// The new address works until the program ends, even after
     /// [`Recorder::finish`].
     ///

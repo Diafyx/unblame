@@ -23,8 +23,13 @@
 //! the memory of all connections together. [`send_with`] takes another time,
 //! and the [`Hold`] that its reply counts in.
 //!
-//! Every connection carries one request and one response, and then closes.
-//! There is no TLS and no keep-alive.
+//! The server keeps a connection open after a response, so that the caller
+//! can send the next request on it (keep-alive). It closes the connection when
+//! the caller closes it, asks for it with `connection: close`, speaks
+//! HTTP/1.0, sends a request that cannot be read, or sends nothing for the
+//! time that each read may wait. Every response it writes says where it ends,
+//! so the caller always knows where the next one starts. The client sends one
+//! request on each connection, and then closes it. There is no TLS.
 //!
 //! Chunked bodies can be read but are never written. A sender uses them when
 //! it does not know the size of a body in advance: it sends pieces, each with
@@ -399,8 +404,14 @@ impl Default for Settings {
 /// Answers requests until accepting a connection fails. Each connection gets
 /// its own thread, up to [`MAX_CONNECTIONS`] at a time.
 ///
+/// A connection carries one request after another, each after the response
+/// to the one before. It closes when the caller closes it or sends nothing
+/// for [`TIMEOUT`], after a request with `connection: close` or from HTTP/1.0,
+/// and after a response from the handler with `connection: close`.
+///
 /// A request that cannot be read gets `400 Bad Request` with the reason in
-/// the body. If the handler panics, or returns a response that cannot be
+/// the body, and the connection closes, because the end of that request is
+/// not known. If the handler panics, or returns a response that cannot be
 /// written, the caller gets `500 Internal Server Error`.
 ///
 /// # Errors
@@ -421,7 +432,7 @@ where
 /// Unavailable`, with a reason that names the limit, and the handler never
 /// sees it. The handler gets the hold of its connection, so that a reply it
 /// reads with [`send_with`] counts too. The hold is given back once the
-/// response is written.
+/// response is written, before the next request on the connection is read.
 ///
 /// # Errors
 ///
@@ -526,35 +537,55 @@ fn answer(
     timeout: Duration,
 ) -> io::Result<()> {
     set_timeouts(stream, timeout)?;
+    // The reader lives as long as the connection: it may already hold the
+    // start of the next request.
     let mut reader = BufReader::new(stream);
-    let (method, response) = match read_request_in(&mut reader, &mut hold) {
-        Ok(request) => (
-            request.method.clone(),
-            panic::catch_unwind(AssertUnwindSafe(|| handler(request, &mut hold)))
-                .unwrap_or_else(|_| Response::new(500, "the server failed to answer")),
-        ),
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-            ("GET".to_owned(), Response::new(400, error.to_string()))
+    // Ends when the caller closes the connection between two requests. A
+    // caller that sends nothing for `timeout` makes the read fail, so an idle
+    // connection never holds its thread for longer.
+    while !reader.fill_buf()?.is_empty() {
+        let (method, response, keep) = match read_next_request(&mut reader, &mut hold) {
+            Ok((request, keep)) => (
+                request.method.clone(),
+                panic::catch_unwind(AssertUnwindSafe(|| handler(request, &mut hold)))
+                    .unwrap_or_else(|_| Response::new(500, "the server failed to answer")),
+                keep,
+            ),
+            // Where a bad request ends is not known, so nothing after it can
+            // be read as a request.
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => (
+                "GET".to_owned(),
+                Response::new(400, error.to_string()),
+                false,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                // What this request holds is of no use any more.
+                hold.keep(0);
+                let response = Response::new(503, error.to_string());
+                write_response(&mut stream, &response, "GET")?;
+                return drain(stream, reader, timeout);
+            }
+            Err(error) => return Err(error),
+        };
+        let keep = keep && !asks_to_close(&response.headers);
+        // A response is checked in full before any of it is written, so a bad
+        // one can still be replaced.
+        match write_reply(&mut stream, &response, &method, !keep) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => write_reply(
+                &mut stream,
+                &Response::new(500, "the server made a response that cannot be sent"),
+                &method,
+                !keep,
+            )?,
+            result => result?,
         }
-        Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
-            // What this request holds is of no use any more.
-            drop(hold);
-            let response = Response::new(503, error.to_string());
-            write_response(&mut stream, &response, "GET")?;
-            return drain(stream, reader, timeout);
+        if !keep {
+            return Ok(());
         }
-        Err(error) => return Err(error),
-    };
-    // A response is checked in full before any of it is written, so a bad
-    // one can still be replaced.
-    match write_response(&mut stream, &response, &method) {
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => write_response(
-            &mut stream,
-            &Response::new(500, "the server made a response that cannot be sent"),
-            &method,
-        ),
-        result => result,
+        // The next request starts with nothing held.
+        hold.keep(0);
     }
+    Ok(())
 }
 
 /// Reads the rest of a request that was refused before it was read in full,
@@ -657,6 +688,14 @@ pub fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
 
 /// Reads one request, and counts it in `hold`.
 fn read_request_in(reader: &mut impl BufRead, hold: &mut Hold) -> io::Result<Request> {
+    read_next_request(reader, hold).map(|(request, _)| request)
+}
+
+/// Reads one request, and counts it in `hold`. Also says whether the caller
+/// lets the connection stay open for another request: only HTTP/1.1 does,
+/// unless it sends `connection: close`. HTTP/1.0 can ask for it in another
+/// way, but that is not supported, so such a connection closes.
+fn read_next_request(reader: &mut impl BufRead, hold: &mut Hold) -> io::Result<(Request, bool)> {
     let line = read_line(reader)?;
     hold.take(line.len())?;
     let mut parts = line.split(' ');
@@ -674,13 +713,15 @@ fn read_request_in(reader: &mut impl BufRead, hold: &mut Hold) -> io::Result<Req
         Framing::Chunked => read_chunks(reader, hold)?,
         Framing::Unstated => Vec::new(),
     };
+    let keep = version == "HTTP/1.1" && !asks_to_close(&headers);
     headers.retain(|(name, _)| !(is_for_connection(name) || is_length(name)));
-    Ok(Request {
+    let request = Request {
         method: method.to_owned(),
         path: path.to_owned(),
         headers,
         body,
-    })
+    };
+    Ok((request, keep))
 }
 
 /// Reads the response to a request with this method. The method matters: the
@@ -787,6 +828,7 @@ pub fn write_request(writer: &mut impl Write, request: &Request) -> io::Result<(
         &request.headers,
         Some(&length),
         &request.body,
+        true,
     )
 }
 
@@ -810,6 +852,19 @@ pub fn write_response(
     response: &Response,
     method: &str,
 ) -> io::Result<()> {
+    write_reply(writer, response, method, true)
+}
+
+/// Writes a response like [`write_response`]. With `close` false it has no
+/// `connection` header, which in HTTP/1.1 means that the connection stays
+/// open. Either way, the caller can tell where the response ends without
+/// waiting for the connection to close.
+fn write_reply(
+    writer: &mut impl Write,
+    response: &Response,
+    method: &str,
+    close: bool,
+) -> io::Result<()> {
     if !(100..=999).contains(&response.status) {
         return Err(bad("the status must be from 100 to 999"));
     }
@@ -822,6 +877,7 @@ pub fn write_response(
             &response.headers,
             Some(&size),
             &response.body,
+            close,
         );
     }
     let length = match response.header("content-length") {
@@ -832,7 +888,7 @@ pub fn write_response(
         None if method == "HEAD" && !response.body.is_empty() => Some(&*size),
         None => None,
     };
-    write_message(writer, &first, &response.headers, length, &[])
+    write_message(writer, &first, &response.headers, length, &[], close)
 }
 
 /// Whether the response to this method with this status has a body.
@@ -891,6 +947,16 @@ fn is_for_connection(name: &str) -> bool {
 
 fn is_length(name: &str) -> bool {
     name.eq_ignore_ascii_case("content-length")
+}
+
+/// Whether a `connection` header asks to close the connection after this
+/// message. Its value is a list of words, such as `keep-alive, upgrade`.
+fn asks_to_close(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|word| word.trim().eq_ignore_ascii_case("close"))
 }
 
 /// Reads the header lines up to the empty line that ends them, and counts
@@ -1096,6 +1162,7 @@ fn write_message(
     headers: &[(String, String)],
     length: Option<&str>,
     body: &[u8],
+    close: bool,
 ) -> io::Result<()> {
     if body.len() > MAX_BODY {
         return Err(too_large());
@@ -1129,7 +1196,10 @@ fn write_message(
         head.push_str(length);
         head.push_str("\r\n");
     }
-    head.push_str("connection: close\r\n\r\n");
+    if close {
+        head.push_str("connection: close\r\n");
+    }
+    head.push_str("\r\n");
     // A small body goes in one buffer with the headers, so the message leaves
     // in as few network packets as it can. A large one is not copied, so that
     // it is never in memory twice.
@@ -1734,7 +1804,7 @@ mod tests {
             );
             // Nothing comes after the headers.
             let mut stream = TcpStream::connect(address).unwrap();
-            write!(stream, "HEAD {path} HTTP/1.1\r\n\r\n").unwrap();
+            write!(stream, "HEAD {path} HTTP/1.1\r\nconnection: close\r\n\r\n").unwrap();
             let mut text = String::new();
             stream.read_to_string(&mut text).unwrap();
             assert!(text.ends_with("\r\n\r\n"), "{text}");
@@ -1921,6 +1991,126 @@ mod tests {
         assert_eq!(reply.body_text(), Some("ok"));
     }
 
+    /// Connects with a limit on each read, so that a connection that stays
+    /// open by mistake fails the test instead of holding it up.
+    fn connect(address: SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+    }
+
+    /// Whether the other side has closed the connection, with nothing more to
+    /// read.
+    fn closed(reader: &mut impl Read) -> bool {
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).is_ok() && rest.is_empty()
+    }
+
+    #[test]
+    fn only_http_1_1_without_close_keeps_the_connection() {
+        let keeps = |text: &str| {
+            let (request, keep) = read_next_request(&mut text.as_bytes(), &mut Hold::default())
+                .expect("the request can be read");
+            // The header belongs to the connection, so it is never passed on.
+            assert_eq!(request.header("connection"), None, "{text}");
+            keep
+        };
+        assert!(keeps("GET / HTTP/1.1\r\n\r\n"));
+        assert!(keeps("GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n"));
+        assert!(!keeps("GET / HTTP/1.1\r\nconnection: close\r\n\r\n"));
+        assert!(!keeps(
+            "GET / HTTP/1.1\r\nConnection: Upgrade, CLOSE\r\n\r\n"
+        ));
+        assert!(!keeps(
+            "GET / HTTP/1.1\r\nconnection: keep-alive\r\nconnection: close\r\n\r\n"
+        ));
+        assert!(!keeps("GET / HTTP/1.0\r\n\r\n"));
+        assert!(!keeps("GET / HTTP/1.0\r\nconnection: keep-alive\r\n\r\n"));
+
+        // A response that lets the connection stay open says nothing about it.
+        let mut bytes = Vec::new();
+        write_reply(&mut bytes, &Response::new(200, "ok"), "GET", false).unwrap();
+        assert_eq!(bytes, b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+    }
+
+    #[test]
+    fn a_connection_carries_one_request_after_another() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let address = start(MAX_CONNECTIONS, move |request| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Response::new(200, request.path)
+        });
+        let mut stream = connect(address);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+        // One request, and its answer, which leaves the connection open.
+        stream.write_all(b"GET /1 HTTP/1.1\r\n\r\n").unwrap();
+        let expected = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n/1";
+        let mut first = vec![0; expected.len()];
+        reader.read_exact(&mut first).unwrap();
+        assert_eq!(first, expected);
+
+        // Two more at once. The second waits until the first is answered.
+        // The last one asks to close the connection.
+        stream
+            .write_all(
+                b"POST /2 HTTP/1.1\r\ncontent-length: 2\r\n\r\nhi\
+                  GET /3 HTTP/1.1\r\nConnection: keep-alive, close\r\n\r\n",
+            )
+            .unwrap();
+        assert_eq!(read_response(&mut reader, "POST").unwrap().body, b"/2");
+        assert_eq!(read_response(&mut reader, "GET").unwrap().body, b"/3");
+        assert!(closed(&mut reader));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn some_connections_close_after_one_request() {
+        let address = start(MAX_CONNECTIONS, |request| match &*request.path {
+            "/bye" => Response::new(200, "bye").with_header("Connection", "close"),
+            _ => Response::new(200, "ok"),
+        });
+        for (request, status) in [
+            ("GET / HTTP/1.0\r\n\r\n", 200),
+            ("GET / HTTP/1.1\r\nconnection: close\r\n\r\n", 200),
+            // The handler asks for it.
+            ("GET /bye HTTP/1.1\r\n\r\n", 200),
+            // Where a bad request ends is not known.
+            ("GET / HTTP/1.1\r\nno colon\r\n\r\n", 400),
+        ] {
+            let mut stream = connect(address);
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut reader = BufReader::new(stream);
+            let reply = read_response(&mut reader, "GET").unwrap();
+            assert_eq!(reply.status, status, "{request}");
+            assert!(closed(&mut reader), "{request}");
+        }
+    }
+
+    #[test]
+    fn an_idle_connection_closes_after_the_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let settings = Settings::new().with_timeout(Duration::from_millis(300));
+            serve_with(&listener, &settings, |_, _| Response::new(200, "ok"))
+        });
+        let mut stream = connect(address);
+        stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut reader = BufReader::new(stream);
+        assert_eq!(read_response(&mut reader, "GET").unwrap().body, b"ok");
+        let started = Instant::now();
+        assert!(closed(&mut reader));
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(200) && waited < Duration::from_secs(2),
+            "{waited:?}"
+        );
+    }
+
     const KIB: usize = 1024;
     const MIB: usize = 1024 * KIB;
 
@@ -2087,6 +2277,38 @@ mod tests {
         assert_eq!(reply.body_text(), Some("1"));
         assert!(hold.bytes() > 0);
         drop(hold);
+        wait_until_free(&budget);
+    }
+
+    /// Two of these requests do not fit in the budget together, so each one
+    /// must give back what it held before the next one is read.
+    #[test]
+    fn each_request_on_a_connection_gives_back_what_it_held() {
+        let budget = Budget::new(MIB);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let shared = budget.clone();
+        thread::spawn(move || {
+            let settings = Settings::new().with_budget(&shared);
+            serve_with(&listener, &settings, |request, _| {
+                Response::new(200, request.body.len().to_string())
+            })
+        });
+        let mut stream = connect(address);
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let size = 600 * KIB;
+        let request = [
+            format!("POST / HTTP/1.1\r\ncontent-length: {size}\r\n\r\n").into_bytes(),
+            vec![b'x'; size],
+        ]
+        .concat();
+        for _ in 0..3 {
+            stream.write_all(&request).unwrap();
+            let reply = read_response(&mut reader, "POST").unwrap();
+            assert_eq!(reply, Response::new(200, size.to_string()));
+        }
+        assert_eq!(budget.refused(), 0);
+        drop((stream, reader));
         wait_until_free(&budget);
     }
 }

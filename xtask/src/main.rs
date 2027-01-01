@@ -88,7 +88,7 @@ const OTHERS: &[Task] = &[
     },
     Task {
         name: "dist",
-        about: "Build the release files for x86_64 Linux in target/dist",
+        about: "Build the release files for Linux in target/dist",
         run: dist::run,
     },
     Task {

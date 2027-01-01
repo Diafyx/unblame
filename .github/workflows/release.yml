@@ -1,7 +1,7 @@
 name: Release
 
-# Builds the Linux program with `cargo xtask dist` and publishes it on the
-# releases page, with a checksum file and a signed build attestation.
+# Builds the Linux programs with `cargo xtask dist` and publishes them on the
+# releases page, with one checksum file and a signed build attestation.
 #
 # Only a version tag (v0.1.0) publishes, and only after a maintainer approves
 # the `release` environment. A manual run, and a pull request that changes
@@ -31,11 +31,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # One program for each processor. Each is built on a runner with that
+  # processor, because xtask runs the program to check it.
   build:
-    name: build
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     # The program carries its own C library (musl), so the system it is built
     # on does not limit where it runs.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -49,12 +59,15 @@ jobs:
         run: rustup toolchain install
       # The target of the release program, for the toolchain above.
       - name: Add the musl target
-        run: rustup target add x86_64-unknown-linux-musl
+        env:
+          TARGET: ${{ matrix.arch }}-unknown-linux-musl
+        run: rustup target add "$TARGET"
       # For a tag, xtask stops before building if the tag is not `v` plus the
       # version in Cargo.toml. The files in the archive get the time of the
       # commit, so the same commit gives the same archive.
       - name: Build the release files
         env:
+          RELEASE_ARCH: ${{ matrix.arch }}
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
@@ -62,19 +75,56 @@ jobs:
           cargo xtask dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dist
+          name: dist-${{ matrix.arch }}
           path: |
-            target/dist/unblame-x86_64-linux.tar.gz
+            target/dist/unblame-${{ matrix.arch }}-linux.tar.gz
             target/dist/SHA256SUMS
             target/dist/notes.md
           if-no-files-found: error
           retention-days: 7
 
-  # Publishes exactly the files that `build` made. The `release` environment
-  # waits for a maintainer's approval and accepts only v* tags.
+  # Puts the archives of all the builds together, with one checksum file
+  # for all of them. It runs in a trial too, so a trial checks what a
+  # release would publish.
+  collect:
+    name: collect
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: builds
+      # Each build made the same notes, from the same commit.
+      - name: Join the checksums
+        run: |
+          mkdir dist
+          for arch in x86_64 aarch64; do
+            (cd "builds/dist-$arch" && sha256sum --check SHA256SUMS)
+            mv "builds/dist-$arch/unblame-$arch-linux.tar.gz" dist/
+            cat "builds/dist-$arch/SHA256SUMS" >> dist/SHA256SUMS
+          done
+          cmp builds/dist-x86_64/notes.md builds/dist-aarch64/notes.md
+          mv builds/dist-x86_64/notes.md dist/
+          cd dist && sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: |
+            dist/unblame-x86_64-linux.tar.gz
+            dist/unblame-aarch64-linux.tar.gz
+            dist/SHA256SUMS
+            dist/notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  # Publishes exactly the files that `collect` put together. The `release`
+  # environment waits for a maintainer's approval and accepts only v* tags.
   publish:
     name: publish
-    needs: build
+    needs: collect
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -88,12 +138,15 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Check the checksum
+      - name: Check the checksums
         working-directory: dist
         run: sha256sum --check SHA256SUMS
+      # One attestation that names both archives.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/unblame-x86_64-linux.tar.gz
+          subject-path: |
+            dist/unblame-x86_64-linux.tar.gz
+            dist/unblame-aarch64-linux.tar.gz
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,6 +154,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: >-
           gh release create "$TAG"
-          dist/unblame-x86_64-linux.tar.gz dist/SHA256SUMS
+          dist/unblame-x86_64-linux.tar.gz dist/unblame-aarch64-linux.tar.gz dist/SHA256SUMS
           --repo "$REPO" --verify-tag
           --title "unblame ${TAG#v}" --notes-file dist/notes.md

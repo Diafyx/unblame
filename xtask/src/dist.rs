@@ -6,25 +6,56 @@
 //! before building if the tag is not `v` plus the version in `Cargo.toml`.
 //! The files go to `dist/` in the target folder.
 //!
-//! The program is built for the Rust target `x86_64-unknown-linux-musl`,
-//! which links the C library musl into it. So it needs no C library on the
-//! system, and runs on any `x86_64` Linux. Before it is packed, the build is
-//! checked: it must not need a dynamic loader.
+//! A release has a program for each processor in [`ARCHES`]. One run builds
+//! one of them: `x86_64`, or the one that `RELEASE_ARCH` names, such as
+//! `RELEASE_ARCH=aarch64`. It must run on Linux on that processor, because
+//! the build is checked by running it.
+//!
+//! The program is built for a musl Rust target, such as
+//! `x86_64-unknown-linux-musl`, which links the C library musl into it. So it
+//! needs no C library on the system, and runs on any Linux on its processor.
+//! Before it is packed, the build is checked: it must not need a dynamic
+//! loader, and it must print its version.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The name of the archive, and of the folder inside it. It has no version
-/// number, so that a link to the latest release always works.
-const ARCHIVE: &str = "unblame-x86_64-linux";
+/// A processor that the release has a program for.
+#[derive(Debug)]
+struct Arch {
+    /// The name of the processor, as Rust and `RELEASE_ARCH` spell it.
+    name: &'static str,
+    /// The Rust target of the program. The build says how to add it if it
+    /// is missing.
+    target: &'static str,
+}
 
-/// The Rust target of the release program. Add it with
-/// `rustup target add x86_64-unknown-linux-musl`.
-const TARGET: &str = "x86_64-unknown-linux-musl";
+impl Arch {
+    /// The name of the archive, and of the folder inside it, such as
+    /// `unblame-x86_64-linux`. It has no version number, so that a link to
+    /// the latest release always works.
+    fn archive(&self) -> String {
+        format!("unblame-{}-linux", self.name)
+    }
+}
+
+/// The processors of the release. The first one is built when
+/// `RELEASE_ARCH` is not set.
+const ARCHES: &[Arch] = &[
+    Arch {
+        name: "x86_64",
+        target: "x86_64-unknown-linux-musl",
+    },
+    Arch {
+        name: "aarch64",
+        target: "aarch64-unknown-linux-musl",
+    },
+];
 
 /// The file with the checksum of the archive, in the format of `sha256sum`.
+/// The release workflow joins the files of all the builds into one.
 const CHECKSUMS: &str = "SHA256SUMS";
 
 /// The release notes, for the releases page. Not part of the release.
@@ -36,9 +67,14 @@ const EXTRA_FILES: &[&str] = &["LICENSE", "NOTICE", "README.md"];
 
 /// Builds the release files. See the module docs.
 pub fn run(root: &Path) -> Result<(), String> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    let arch = pick_arch(env::var("RELEASE_ARCH").ok().as_deref())?;
+    let name = arch.name;
+    if !cfg!(target_os = "linux") || env::consts::ARCH != name {
         return Err(format!(
-            "the release is built on x86_64 Linux, for {ARCHIVE}"
+            "the program for {name} is built on {name} Linux, because the build runs it \
+             to check it. This machine is {} on {}.",
+            env::consts::OS,
+            env::consts::ARCH
         ));
     }
     let version = workspace_version(&crate::read_text(&root.join("Cargo.toml"))?)?;
@@ -48,7 +84,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
     let notes = release_notes(&crate::read_text(&root.join("CHANGELOG.md"))?, &version)?;
 
-    check_target(root)?;
+    check_target(root, arch.target)?;
     crate::cargo(
         root,
         &[
@@ -58,35 +94,54 @@ pub fn run(root: &Path) -> Result<(), String> {
             "--package",
             "unblame",
             "--target",
-            TARGET,
+            arch.target,
         ],
         &[],
     )?;
     let target = target_dir(root);
-    let program = target.join(TARGET).join("release").join("unblame");
+    let program = target.join(arch.target).join("release").join("unblame");
     check_static(&program)?;
     check_program(root, &program, &version)?;
 
     let dist = target.join("dist");
-    let folder = dist.join(ARCHIVE);
+    let folder_name = arch.archive();
+    let folder = dist.join(&folder_name);
     fs::create_dir_all(&folder)
         .map_err(|error| format!("could not make {}: {error}", folder.display()))?;
     copy(&program, &folder.join("unblame"))?;
-    for name in EXTRA_FILES {
-        copy(&root.join(name), &folder.join(name))?;
+    for file in EXTRA_FILES {
+        copy(&root.join(file), &folder.join(file))?;
     }
-    let archive = format!("{ARCHIVE}.tar.gz");
-    pack(&dist, &archive)?;
+    let archive = format!("{folder_name}.tar.gz");
+    pack(&dist, &folder_name, &archive)?;
     let line = checksum(&dist, &archive)?;
     write(&dist.join(CHECKSUMS), &line)?;
     write(&dist.join(NOTES), &notes)?;
 
     println!();
-    println!("unblame {version} for x86_64 Linux, in {}:", dist.display());
+    println!("unblame {version} for {name} Linux, in {}:", dist.display());
     println!("  {archive}");
     println!("  {CHECKSUMS}: {}", line.trim_end());
     println!("  {NOTES} (the release notes, not a release file)");
     Ok(())
+}
+
+/// The processor that `RELEASE_ARCH` names. Not set or empty means the
+/// first one, `x86_64`.
+fn pick_arch(value: Option<&str>) -> Result<&'static Arch, String> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(&ARCHES[0]);
+    };
+    ARCHES
+        .iter()
+        .find(|arch| arch.name == value)
+        .ok_or_else(|| {
+            let names: Vec<&str> = ARCHES.iter().map(|arch| arch.name).collect();
+            format!(
+                "RELEASE_ARCH is `{value}`, but the release has a program only for: {}",
+                names.join(", ")
+            )
+        })
 }
 
 /// The version in the `[workspace.package]` table of the root `Cargo.toml`,
@@ -177,16 +232,16 @@ fn target_dir(root: &Path) -> PathBuf {
 
 /// Stops before building if the Rust target of the release is missing, with
 /// the command that adds it. Cargo's own error would not say how.
-fn check_target(root: &Path) -> Result<(), String> {
+fn check_target(root: &Path, target: &str) -> Result<(), String> {
     let output = crate::output(root, "rustc", &["--print", "sysroot"], None)?;
     let sysroot = String::from_utf8_lossy(&output.stdout);
-    let library = Path::new(sysroot.trim()).join("lib/rustlib").join(TARGET);
+    let library = Path::new(sysroot.trim()).join("lib/rustlib").join(target);
     if output.status.success() && library.is_dir() {
         Ok(())
     } else {
         Err(format!(
-            "the release is built for the Rust target {TARGET}, which is not installed. \
-             Add it with `rustup target add {TARGET}`."
+            "the release is built for the Rust target {target}, which is not installed. \
+             Add it with `rustup target add {target}`."
         ))
     }
 }
@@ -253,10 +308,10 @@ fn check_program(root: &Path, program: &Path, version: &str) -> Result<(), Strin
     }
 }
 
-/// Makes `<name>` in `dir` from the folder `ARCHIVE`, with gzip. With
+/// Makes `<name>` in `dir` from `folder` in `dir`, with gzip. With
 /// `SOURCE_DATE_EPOCH` set, as the workflow does, every file gets that time,
 /// so the same commit gives the same archive.
-fn pack(dir: &Path, name: &str) -> Result<(), String> {
+fn pack(dir: &Path, folder: &str, name: &str) -> Result<(), String> {
     let mut args = vec![
         "--create".to_owned(),
         "--file".to_owned(),
@@ -276,8 +331,8 @@ fn pack(dir: &Path, name: &str) -> Result<(), String> {
         args.push(format!("--mtime=@{epoch}"));
     }
     // Only the named files, so nothing else in the folder ends up inside.
-    args.push(format!("{ARCHIVE}/unblame"));
-    args.extend(EXTRA_FILES.iter().map(|file| format!("{ARCHIVE}/{file}")));
+    args.push(format!("{folder}/unblame"));
+    args.extend(EXTRA_FILES.iter().map(|file| format!("{folder}/{file}")));
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     crate::run(dir, "tar", &args, &[])
 }
@@ -327,6 +382,23 @@ version = "9.9.9"
         assert_eq!(workspace_version(manifest).unwrap(), "0.1.0");
         let other = "[package]\nversion = \"1.0.0\"\n\n[workspace.package]\nedition = \"2024\"\n";
         assert!(workspace_version(other).is_err());
+    }
+
+    #[test]
+    fn release_arch_picks_the_program() {
+        for value in [None, Some("")] {
+            let arch = pick_arch(value).unwrap();
+            assert_eq!(arch.target, "x86_64-unknown-linux-musl");
+            // The name that the README and old download links use.
+            assert_eq!(arch.archive(), "unblame-x86_64-linux");
+        }
+        let arch = pick_arch(Some("aarch64")).unwrap();
+        assert_eq!(arch.target, "aarch64-unknown-linux-musl");
+        assert_eq!(arch.archive(), "unblame-aarch64-linux");
+        for value in ["arm64", "AARCH64", "x86_64 ", "riscv64"] {
+            let error = pick_arch(Some(value)).unwrap_err();
+            assert!(error.contains("only for: x86_64, aarch64"), "{error}");
+        }
     }
 
     #[test]

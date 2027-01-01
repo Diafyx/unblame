@@ -40,17 +40,18 @@ The [user guide](docs/guide.md) explains how to build unblame, every command and
 
 ## Download
 
-The [releases page](https://github.com/Diafyx/unblame/releases) has the `unblame` program for x86_64 Linux. It carries its own C library, so it does not depend on the one of the system. It needs no Rust. To download the latest release, check it and run it:
+The [releases page](https://github.com/Diafyx/unblame/releases) has the `unblame` program for Linux on two kinds of processor: `unblame-x86_64-linux.tar.gz` for 64-bit Intel and AMD, and `unblame-aarch64-linux.tar.gz` for 64-bit ARM (ARM64). It carries its own C library, so it does not depend on the one of the system. It needs no Rust. To download the latest release for your processor, check it and run it:
 
 ```sh
-curl -LO https://github.com/Diafyx/unblame/releases/latest/download/unblame-x86_64-linux.tar.gz
+arch="$(uname -m)"
+curl -LO "https://github.com/Diafyx/unblame/releases/latest/download/unblame-$arch-linux.tar.gz"
 curl -LO https://github.com/Diafyx/unblame/releases/latest/download/SHA256SUMS
-sha256sum --check SHA256SUMS
-tar -xzf unblame-x86_64-linux.tar.gz
-./unblame-x86_64-linux/unblame --help
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf "unblame-$arch-linux.tar.gz"
+"./unblame-$arch-linux/unblame" --help
 ```
 
-With the [GitHub CLI](https://cli.github.com), `gh attestation verify unblame-x86_64-linux.tar.gz --repo Diafyx/unblame` also shows that the release workflow of this repository built the archive. Every change is listed in the [changelog](CHANGELOG.md).
+`uname -m` prints `x86_64` or `aarch64`, the name in the archive. `SHA256SUMS` has a line for each archive, and `--ignore-missing` skips the one you did not download. With the [GitHub CLI](https://cli.github.com), `gh attestation verify "unblame-$arch-linux.tar.gz" --repo Diafyx/unblame` also shows that the release workflow of this repository built the archive. Every change is listed in the [changelog](CHANGELOG.md).
 
 ## Status
 

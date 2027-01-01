@@ -67,7 +67,8 @@ fn start_raw(reply: &'static str) -> SocketAddr {
     address
 }
 
-/// Sends bytes to an address and returns everything that comes back.
+/// Sends bytes to an address and returns everything that comes back, until
+/// the connection closes.
 fn send_raw(address: SocketAddr, request: &str) -> String {
     let mut stream = TcpStream::connect(address).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
@@ -86,7 +87,7 @@ fn chunked_traffic_is_passed_on_and_recorded_in_one_piece() {
     );
     let reply = send_raw(
         recorder.watch("files", service).unwrap(),
-        "PUT /a HTTP/1.1\r\nHost: files\r\nTransfer-Encoding: chunked\r\n\r\n\
+        "PUT /a HTTP/1.1\r\nHost: files\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n\
          2\r\nab\r\n1\r\nc\r\n0\r\n\r\n",
     );
     assert_eq!(
@@ -109,13 +110,57 @@ fn a_reply_to_head_keeps_the_size_it_states() {
     let service = start_raw("HTTP/1.1 200 OK\r\nContent-Length: 5000000000\r\n\r\n");
     let address = recorder.watch("files", service).unwrap();
     assert_eq!(
-        send_raw(address, "HEAD /large HTTP/1.1\r\nHost: files\r\n\r\n"),
+        send_raw(
+            address,
+            "HEAD /large HTTP/1.1\r\nHost: files\r\nConnection: close\r\n\r\n"
+        ),
         "HTTP/1.1 200 OK\r\ncontent-length: 5000000000\r\nconnection: close\r\n\r\n"
     );
     recorder.finish().unwrap();
 
     let reply = Response::new(200, "").with_header("Content-Length", "5000000000");
     assert_eq!(load(&path).unwrap()[0].reply, Ok(reply));
+}
+
+#[test]
+fn two_requests_on_one_connection_are_two_exchanges_in_order() {
+    let path = path("keep-alive.unblame");
+    let recorder = Recorder::create(&path).unwrap();
+    let address = recorder.watch("echo", start(echo)).unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    // A connection that stays open by mistake fails the test here instead of
+    // holding it up.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+    stream
+        .write_all(b"POST /first HTTP/1.1\r\ncontent-length: 3\r\n\r\none")
+        .unwrap();
+    let first = unblame_http::read_response(&mut reader, "POST").unwrap();
+    // The second request goes on the same connection, after the first reply.
+    stream
+        .write_all(b"GET /second HTTP/1.1\r\nconnection: close\r\n\r\n")
+        .unwrap();
+    let second = unblame_http::read_response(&mut reader, "GET").unwrap();
+    let mut rest = Vec::new();
+    assert_eq!(reader.read_to_end(&mut rest).unwrap(), 0);
+    assert_eq!(first.header("target"), Some("POST /first"));
+    assert_eq!(first.body, b"one");
+    assert_eq!(second.header("target"), Some("GET /second"));
+    assert_eq!(recorder.finish().unwrap(), 2);
+
+    let exchanges = load(&path).unwrap();
+    let seen: Vec<_> = exchanges
+        .iter()
+        .map(|exchange| (exchange.request.path.as_str(), exchange.start, exchange.end))
+        .collect();
+    assert_eq!(seen, [("/first", 0, 1), ("/second", 2, 3)]);
+    assert_eq!(exchanges[0].request, Request::post("/first", "one"));
+    assert_eq!(exchanges[0].reply, Ok(first));
+    assert_eq!(exchanges[1].request, Request::new("GET", "/second"));
+    assert_eq!(exchanges[1].reply, Ok(second));
 }
 
 #[test]

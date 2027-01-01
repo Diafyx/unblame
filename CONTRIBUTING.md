@@ -198,7 +198,7 @@ Large pieces of work have an umbrella issue (label `umbrella`) with sub-issues.
 
 The version lives in one place, `[workspace.package]` in `Cargo.toml`, and every crate uses it. unblame follows [Semantic Versioning](https://semver.org). Before 1.0, a release with a new feature or a breaking change raises the minor version (0.1.0 to 0.2.0), and a release with only fixes raises the patch version (0.1.0 to 0.1.1).
 
-A release is the program for x86_64 Linux, built by the [release workflow](.github/workflows/release.yml) and published on the [releases page](https://github.com/Diafyx/unblame/releases). Only a maintainer can publish one:
+A release is the program for Linux on x86_64 and on aarch64 (ARM64), built by the [release workflow](.github/workflows/release.yml) and published on the [releases page](https://github.com/Diafyx/unblame/releases). Only a maintainer can publish one:
 
 1. Merge every issue in the version's milestone.
 2. Merge a pull request that sets the version in `Cargo.toml` and `Cargo.lock`, and adds its section to [`CHANGELOG.md`](CHANGELOG.md) with the day of the release. That section becomes the release notes.
@@ -212,9 +212,9 @@ A release is the program for x86_64 Linux, built by the [release workflow](.gith
    git push origin v0.1.0
    ```
 
-5. The workflow checks that the tag matches the version in `Cargo.toml`, and stops if not. It builds the archive and its checksum, then waits. A maintainer approves the `release` environment in the run, and the workflow publishes the release with a signed build attestation.
-6. Download the release on a clean Ubuntu 24.04 machine, check the checksum and the attestation, and run the guide's example with it. Then close the milestone.
+5. The workflow checks that the tag matches the version in `Cargo.toml`, and stops if not. It builds an archive for each processor, on a runner with that processor, and one `SHA256SUMS` file for both, then waits. A maintainer approves the `release` environment in the run, and the workflow publishes the release with a signed build attestation.
+6. Download both archives and check the checksums and the attestation. Run the guide's example with the x86_64 program on a clean Ubuntu 24.04 machine. The build already ran the aarch64 program on the ARM runner, to check that it prints its version. Then close the milestone.
 
 Never move or reuse a published tag. A fix is a new patch release.
 
-`cargo xtask dist` builds the same files on any x86_64 Linux machine, in `target/dist`. It builds for the Rust target `x86_64-unknown-linux-musl`, so that the program runs on any x86_64 Linux. Add the target once with `rustup target add x86_64-unknown-linux-musl`. With `RELEASE_TAG=v0.1.0` set, it checks the tag first, as the workflow does.
+`cargo xtask dist` builds the same files for one processor, in `target/dist`, and runs on Linux on that processor, because it runs the program to check it. It builds the x86_64 program, or the aarch64 one with `RELEASE_ARCH=aarch64` set. It uses the Rust target `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`, so that the program runs on any Linux on its processor. Add the target once, for example with `rustup target add x86_64-unknown-linux-musl`. With `RELEASE_TAG=v0.1.0` set, it checks the tag first, as the workflow does.

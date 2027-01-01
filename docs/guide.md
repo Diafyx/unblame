@@ -213,7 +213,7 @@ The line in the report says why. What to do:
 
 ### The report as JSON
 
-For a script or a CI job, `unblame judge --json` prints the same report as one JSON object on one line. Nothing else goes to the normal output. The lines about the copies still go to the error output, and the exit codes are the same. For the example above, with spaces and line breaks added here to make it easier to read:
+For a script or a CI job, `unblame judge --json` prints the same report as one JSON object on one line. Nothing else goes to the normal output. The lines about the copies still go to the error output, and the exit codes are the same. For the example of step 3, with spaces and line breaks added here to make it easier to read:
 
 ```text
 {
@@ -240,7 +240,7 @@ For a script or a CI job, `unblame judge --json` prints the same report as one J
 
 | Field | What it holds |
 | --- | --- |
-| `version` | The version of this format, now 1. A new field may come without a new version. A field that changes or goes away gives a new version. |
+| `version` | The version of this format, now 1. A new field may come without a new version. A field that changes or goes away, or a new word in `conclusion`, gives a new version. |
 | `conclusion` | What the last line of the report says: `cause` (one change), `any_of` (any one of several changes), `together` (a set of changes), `mismatch` (the replays with nothing undone do not match the recording), `unstable`, `untested` (a change could not be tested), `not_listed` (undoing all the changes fixes nothing), or `unknown`. |
 | `found` | `true` if a cause is named. Then the exit code is 0. |
 | `causes` | The changes that fix every failed request on their own. Undoing any one of them is enough. |

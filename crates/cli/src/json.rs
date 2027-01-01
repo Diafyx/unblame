@@ -2,7 +2,8 @@
 //! scripts. The user guide describes every field.
 //!
 //! The format has a version. A new field may come in the same version, but a
-//! field that changes or goes away gives a new version.
+//! field that changes or goes away, or a new word in `conclusion`, gives a new
+//! version.
 
 use std::fmt::Write;
 use unblame_judge::{Conclusion, Report, Set, Tested, Verdict};

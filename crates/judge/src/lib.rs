@@ -379,42 +379,43 @@ impl Report {
     fn last_line(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let needed = &self.needed;
         match self.conclusion() {
-        Conclusion::Cause => write!(f, "The cause is {}.", self.causes().concat()),
-        Conclusion::AnyOf => write!(
-            f,
-            "Undoing any one of these fixes every failed request: {}.",
-            self.causes().join(", ")
-        ),
-        Conclusion::Together => write!(
-            f,
-            "The cause is {} together: undoing {} fixes every failed request.",
-            list(needed),
-            if needed.len() == 2 {
-                "both"
-            } else {
-                "all of them"
+            Conclusion::Cause => write!(f, "The cause is {}.", self.causes().concat()),
+            Conclusion::AnyOf => write!(
+                f,
+                "Undoing any one of these fixes every failed request: {}.",
+                self.causes().join(", ")
+            ),
+            Conclusion::Together => write!(
+                f,
+                "The cause is {} together: undoing {} fixes every failed request.",
+                list(needed),
+                if needed.len() == 2 {
+                    "both"
+                } else {
+                    "all of them"
+                }
+            ),
+            Conclusion::Mismatch => f.write_str(
+                "A change can be tested only if every replay with nothing undone matches \
+             the recording.",
+            ),
+            Conclusion::Unstable => {
+                f.write_str("No cause is named, because the failure is unstable.")
             }
-        ),
-        Conclusion::Mismatch => f.write_str(
-            "A change can be tested only if every replay with nothing undone matches the recording.",
-        ),
-        Conclusion::Unstable => {
-            f.write_str("No cause is named, because the failure is unstable.")
-        }
-        Conclusion::Untested => f.write_str(
-            "No change that could be tested fixes every failed request. \
+            Conclusion::Untested => f.write_str(
+                "No change that could be tested fixes every failed request. \
              The cause may be a change that could not be tested.",
-        ),
-        Conclusion::NotListed => f.write_str(
-            "Undoing all the changes together fixes none of the failed requests either, \
+            ),
+            Conclusion::NotListed => f.write_str(
+                "Undoing all the changes together fixes none of the failed requests either, \
              so none of the listed changes caused them. The cause is not in the list, \
              such as a change of data or of a service without an `old` command.",
-        ),
-        Conclusion::Unknown => f.write_str(
-            "No single change fixes every failed request. \
+            ),
+            Conclusion::Unknown => f.write_str(
+                "No single change fixes every failed request. \
              Several changes may cause the failure together, or the cause is not listed.",
-        ),
-    }
+            ),
+        }
     }
 }
 

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "unblame"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "unblame-http",
  "unblame-judge",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "unblame-demo"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "unblame-http",
  "unblame-judge",
@@ -25,11 +25,11 @@ dependencies = [
 
 [[package]]
 name = "unblame-http"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "unblame-judge"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "unblame-http",
  "unblame-record",
@@ -38,18 +38,18 @@ dependencies = [
 
 [[package]]
 name = "unblame-netns"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "unblame-record"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "unblame-http",
 ]
 
 [[package]]
 name = "unblame-replay"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "unblame-http",
  "unblame-record",
@@ -57,4 +57,4 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.0"
+version = "0.4.0"

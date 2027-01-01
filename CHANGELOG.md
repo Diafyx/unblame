@@ -6,6 +6,24 @@ This file changes only when a release is prepared. Each section becomes the note
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+A connection to a recorder can now carry many requests, and the releases page has a program for ARM64 Linux too.
+
+### Added
+
+- A caller may send many requests on one connection to a recorder (HTTP/1.1 keep-alive). The recorder answers them one after another, in order, and records each one as its own exchange. It closes the connection when the caller asks for it with `connection: close`, speaks HTTP/1.0, sends a request that cannot be read, or sends nothing for the `timeout`. Before, every connection carried one request and then closed (#80).
+- The releases page has a program for aarch64 (ARM64) Linux, `unblame-aarch64-linux.tar.gz`. Like the x86_64 one, it carries its own C library, so it runs on any aarch64 Linux. `SHA256SUMS` has a line for each archive, and one build attestation names both (#82).
+
+### Known limits
+
+- Only HTTP/1.1 without TLS. A recorder sends each request to the service over a new connection, and a replay sends each request over a new connection.
+- The traffic of a service with `http = no` is not recorded or replayed.
+- When a failure needs more than one change undone, unblame names one set where every change is needed, but not always the smallest set. It looks for one only if undoing all the changes together fixes every failed request.
+- Calls that do not use the network, such as Unix sockets, are not blocked in a copy.
+- A recording holds everything the services send each other, and nothing is hidden. Record only test traffic.
+- The programs on the releases page are only for Linux, on x86_64 and aarch64. The tests run in CI only on x86_64.
+
 ## [0.3.0] - 2027-01-01
 
 unblame now names causes that need more than one change undone, says when none of the changes is to blame, and gives a report that scripts can read. The program on the releases page runs on any x86_64 Linux.
@@ -91,7 +109,8 @@ The first release. unblame finds which change broke your own HTTP services on on
 - A recording holds everything the services send each other, and nothing is hidden. Record only test traffic.
 - The program on the releases page runs on x86_64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04.
 
-[Unreleased]: https://github.com/Diafyx/unblame/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Diafyx/unblame/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Diafyx/unblame/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Diafyx/unblame/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Diafyx/unblame/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Diafyx/unblame/compare/v0.1.0...v0.1.1

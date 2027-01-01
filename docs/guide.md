@@ -376,7 +376,7 @@ unblame starts it in every copy and stops it again. `unblame record` puts no rec
 
 ## Limits
 
-What unblame 0.3 can and cannot do:
+What unblame 0.4 can and cannot do:
 
 - **Linux, one machine.** All services run on the machine where unblame runs.
 - **Plain HTTP.** unblame records and replays HTTP between the services in the config file. It cannot read HTTPS. A service that does not speak HTTP, such as a database, can be in the config file with `http = no`. Its traffic is not recorded, and each copy starts it with only what `files` holds.

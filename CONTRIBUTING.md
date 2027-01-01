@@ -191,6 +191,7 @@ Work is grouped into [milestones](https://github.com/Diafyx/unblame/milestones),
 4. **v0.1.1**: a fix for output that is closed early.
 5. **v0.2.0**: work with more real services: services that do not speak HTTP, bodies up to 16 MiB, a `timeout` setting for slow services, and a cap on the memory that recording takes.
 6. **v0.3.0**: name causes that need more than one change undone, say when none of the changes is to blame, give a report that scripts can read, and run on any x86_64 Linux.
+7. **v0.4.0**: keep a connection open for more than one request, and run on ARM64 Linux too.
 
 Large pieces of work have an umbrella issue (label `umbrella`) with sub-issues.
 

@@ -32,6 +32,8 @@ pub struct Judging {
     pub recording: PathBuf,
     /// How many times each replay runs.
     pub replays: usize,
+    /// Whether the report is printed as JSON.
+    pub json: bool,
 }
 
 /// Reads the command line after `judge`. `None` means that help was asked
@@ -40,6 +42,7 @@ pub fn parse(args: &[OsString]) -> Result<Option<Judging>, String> {
     let mut config = None;
     let mut recording = None;
     let mut replays = None;
+    let mut json = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -66,6 +69,12 @@ pub fn parse(args: &[OsString]) -> Result<Option<Judging>, String> {
                     return Err("--replays is given twice".to_owned());
                 }
             }
+            Some("--json") => {
+                if json {
+                    return Err("--json is given twice".to_owned());
+                }
+                json = true;
+            }
             Some(option) if option.starts_with('-') => {
                 return Err(format!("unknown option `{option}` for judge"));
             }
@@ -80,6 +89,7 @@ pub fn parse(args: &[OsString]) -> Result<Option<Judging>, String> {
         config: config.unwrap_or_else(|| PathBuf::from(crate::config::DEFAULT_FILE)),
         recording: recording.ok_or("judge needs the file of a recording")?,
         replays: replays.unwrap_or(unblame_judge::DEFAULT_TIMES),
+        json,
     }))
 }
 
@@ -152,13 +162,22 @@ fn run(judging: &Judging) -> Result<bool, String> {
         },
     )
     .map_err(|error| error.to_string())?;
-    say("Undoing the change to one service at a time");
-    say(&report);
-    if report.timed_out {
-        say(crate::record::too_slow(
-            "In the replays, some requests",
-            config.timeout,
-        ));
+    let slow = report
+        .timed_out
+        .then(|| crate::record::too_slow("In the replays, some requests", config.timeout));
+    if judging.json {
+        // Only the JSON goes to the normal output, so a script can read it
+        // whole. The note about the timeout is in `timed_out` too.
+        say(crate::json::report(&report));
+        if let Some(slow) = slow {
+            tell(slow);
+        }
+    } else {
+        say("Undoing the change to one service at a time");
+        say(&report);
+        if let Some(slow) = slow {
+            say(slow);
+        }
     }
     Ok(report.found())
 }
@@ -260,6 +279,7 @@ mod tests {
             config: config.into(),
             recording: recording.into(),
             replays,
+            json: false,
         }
     }
 
@@ -278,6 +298,9 @@ mod tests {
             parse_words(&["a", "--config", "x", "--replays", "1"]),
             Ok(Some(judging("x", "a", 1)))
         );
+        let json = parse_words(&["--json", "a"]).unwrap().unwrap();
+        assert!(json.json);
+        assert!(!parse_words(&["a"]).unwrap().unwrap().json);
         assert_eq!(parse_words(&["a", "--help"]), Ok(None));
         assert_eq!(parse_words(&["-h"]), Ok(None));
     }
@@ -295,6 +318,7 @@ mod tests {
             (&["a", "--replays", "two"], "not `two`"),
             (&["a", "--replays", "-1"], "not `-1`"),
             (&["a", "--replays", "2", "--replays", "2"], "given twice"),
+            (&["a", "--json", "--json"], "--json is given twice"),
             (&["a", "--wait", "3"], "unknown option `--wait` for judge"),
         ] {
             let found = parse_words(args).unwrap_err();

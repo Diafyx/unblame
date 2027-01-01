@@ -267,4 +267,31 @@ The cause is a and b together: undoing both fixes every failed request.
         "{stderr}"
     );
     test.assert_clean();
+
+    // The same as JSON, with the replays once each.
+    let judged = test.run(&["judge", "--json", "--replays", "1", "orders.unblame"]);
+    let stdout = text(&judged.stdout);
+    assert_eq!(judged.status.code(), Some(0), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(
+        stdout.starts_with(
+            "{\"version\":1,\"conclusion\":\"together\",\"found\":true,\
+             \"causes\":[],\"needed\":[\"a\",\"b\"],"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "\"together\":{\"changes\":[\"a\",\"b\",\"shop\"],\"verdict\":\"confirmed\",\"fixed\":2,"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            ",{\"changes\":[\"a\",\"b\"],\"verdict\":\"confirmed\",\"fixed\":2,\
+             \"new_problems\":0,\"replays\":1,\"unstable\":false,\"not_started\":null}]"
+        ),
+        "{stdout}"
+    );
+    test.assert_clean();
 }

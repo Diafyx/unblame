@@ -211,6 +211,59 @@ The line in the report says why. What to do:
 - **"because a copy with it undone did not start".** The `old` command of that service does not work. The report shows the first line of the error. `unblame check` shows the whole output. Fix the command and judge again.
 - **"but ... requests go wrong in a new way".** Undoing the change fixed nothing, and broke something else. The old version may not fit the data or the other services any more.
 
+### The report as JSON
+
+For a script or a CI job, `unblame judge --json` prints the same report as one JSON object on one line. Nothing else goes to the normal output. The lines about the copies still go to the error output, and the exit codes are the same. For the example of step 3, with spaces and line breaks added here to make it easier to read:
+
+```text
+{
+  "version": 1,
+  "conclusion": "cause",
+  "found": true,
+  "causes": ["prices"],
+  "needed": [],
+  "requests": 5,
+  "failures": 2,
+  "baseline": {"replays": 3, "mismatches": 0},
+  "changes": [
+    {"change": "prices", "verdict": "confirmed", "fixed": 2, "new_problems": 0,
+     "replays": 3, "unstable": false, "not_started": null},
+    {"change": "shop", "verdict": "ruled_out", "fixed": 0, "new_problems": 0,
+     "replays": 3, "unstable": false, "not_started": null}
+  ],
+  "together": null,
+  "sets": [],
+  "unstable": false,
+  "timed_out": false
+}
+```
+
+| Field | What it holds |
+| --- | --- |
+| `version` | The version of this format, now 1. A new field may come without a new version. A field that changes or goes away, or a new word in `conclusion`, gives a new version. |
+| `conclusion` | What the last line of the report says: `cause` (one change), `any_of` (any one of several changes), `together` (a set of changes), `mismatch` (the replays with nothing undone do not match the recording), `unstable`, `untested` (a change could not be tested), `not_listed` (undoing all the changes fixes nothing), or `unknown`. |
+| `found` | `true` if a cause is named. Then the exit code is 0. |
+| `causes` | The changes that fix every failed request on their own. Undoing any one of them is enough. |
+| `needed` | The changes that must be undone together, for `together`. Otherwise empty. |
+| `requests`, `failures` | How many requests from customers the recording has, and how many of them failed. |
+| `baseline` | The replays with nothing undone: how many ran, and how many requests did not get the recorded status in the last one. |
+| `changes` | One result for each change, in the order of the config file. `change` is its name. |
+| `together` | The result with all the changes undone together, with their names in `changes`. `null` if this was not tested. |
+| `sets` | The smaller sets of changes tried, in order, each with its names in `changes`. |
+| `unstable` | `true` if any replays did not agree with each other. |
+| `timed_out` | `true` if a service sent nothing for longer than `timeout` in any replay. |
+
+Each result has the same fields:
+
+| Field | What it holds |
+| --- | --- |
+| `verdict` | `confirmed`, `ruled_out` or `cannot_tell`, as in the text report. |
+| `fixed` | How many failed requests work in every replay. |
+| `new_problems` | How many requests go wrong in a new way in at least one replay. |
+| `replays` | How many replays the result is based on. 0 if it was not tested. |
+| `unstable` | `true` if its replays did not agree. |
+| `not_started` | Why its copy did not start, or `null`. |
+
 ## Commands
 
 `unblame --help` lists every command and option:
@@ -223,7 +276,7 @@ with one change undone at a time.
 Usage:
   unblame check [--config <file>]
   unblame record [--config <file>] <recording> [-- <command>...]
-  unblame judge [--config <file>] [--replays <n>] <recording>
+  unblame judge [--config <file>] [--replays <n>] [--json] <recording>
 
 Commands:
   check   Start every service in the config file once, wait until each one
@@ -244,6 +297,8 @@ Options:
   -c, --config <file>   The config file [default: unblame.conf]
       --replays <n>     How many times judge runs each replay, from 1 to
                         100 [default: 3]
+      --json            Print the report of judge as one JSON object. The
+                        user guide describes its fields
   -h, --help            Show this help
   -V, --version         Show the version
 

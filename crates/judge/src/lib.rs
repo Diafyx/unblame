@@ -222,11 +222,43 @@ impl Report {
             .collect()
     }
 
+    /// What the report concludes. Its last line says the same in words.
+    #[must_use]
+    pub fn conclusion(&self) -> Conclusion {
+        if self.mismatches > 0 {
+            return Conclusion::Mismatch;
+        }
+        match self.causes()[..] {
+            [_] => Conclusion::Cause,
+            [_, _, ..] => Conclusion::AnyOf,
+            [] if self.unstable() => Conclusion::Unstable,
+            [] if self
+                .results
+                .iter()
+                .any(|tested| tested.not_started.is_some()) =>
+            {
+                Conclusion::Untested
+            }
+            [] if !self.needed.is_empty() => Conclusion::Together,
+            [] if self
+                .together
+                .as_ref()
+                .is_some_and(|together| together.verdict == Verdict::RuledOut) =>
+            {
+                Conclusion::NotListed
+            }
+            [] => Conclusion::Unknown,
+        }
+    }
+
     /// Whether a cause was named: one change, any one of several changes, or
     /// a set of changes that must be undone together.
     #[must_use]
     pub fn found(&self) -> bool {
-        !self.causes().is_empty() || !self.needed.is_empty()
+        matches!(
+            self.conclusion(),
+            Conclusion::Cause | Conclusion::AnyOf | Conclusion::Together
+        )
     }
 
     /// Whether the replays showed a failure that comes and goes: with nothing
@@ -241,22 +273,33 @@ impl Report {
                 .chain(self.sets.iter().map(|set| &set.tested))
                 .any(|tested| tested.unstable)
     }
+}
 
-    /// The last line when no change or set of changes fixes every failed
-    /// request, the failure is stable, and every change could be tested.
-    fn no_single_cause(&self) -> &'static str {
-        match &self.together {
-            Some(together) if together.verdict == Verdict::RuledOut => {
-                "Undoing all the changes together fixes none of the failed requests either, \
-                 so none of the listed changes caused them. The cause is not in the list, \
-                 such as a change of data or of a service without an `old` command."
-            }
-            _ => {
-                "No single change fixes every failed request. \
-                 Several changes may cause the failure together, or the cause is not listed."
-            }
-        }
-    }
+/// What a [`Report`] concludes, from [`Report::conclusion`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conclusion {
+    /// Undoing one change fixes every failed request: the one in
+    /// [`Report::causes`].
+    Cause,
+    /// Undoing any one of several changes fixes every failed request: those
+    /// in [`Report::causes`].
+    AnyOf,
+    /// The changes in [`Report::needed`] must be undone together.
+    Together,
+    /// The replays with nothing undone do not match the recording, so no
+    /// change was tested.
+    Mismatch,
+    /// The replays do not agree with each other, so no cause is named.
+    Unstable,
+    /// A change could not be tested, because its copy did not start. It may
+    /// be the cause.
+    Untested,
+    /// Undoing every change together fixes none of the failed requests, so
+    /// none of the changes caused them.
+    NotListed,
+    /// No change, and no set of changes, was found to fix every failed
+    /// request.
+    Unknown,
 }
 
 impl fmt::Display for Report {
@@ -269,7 +312,7 @@ impl fmt::Display for Report {
             results,
             together,
             sets,
-            needed,
+            needed: _,
             timed_out: _,
         } = self;
         writeln!(f, "{failures} of {requests} recorded requests failed.")?;
@@ -290,55 +333,59 @@ impl fmt::Display for Report {
             for tested in results {
                 writeln!(f, "  {}: {}", tested.change, tested.verdict)?;
             }
-            return f.write_str(
-                "A change can be tested only if every replay with nothing undone matches the recording.",
-            );
+        } else {
+            writeln!(
+                f,
+                "With nothing undone, the same requests fail again ({}).",
+                Replays(*baseline)
+            )?;
+            for tested in results {
+                Line {
+                    tested,
+                    name: &tested.change,
+                    them: false,
+                    failures: *failures,
+                    requests: *requests,
+                }
+                .fmt(f)?;
+            }
+            if let Some(tested) = together {
+                Line {
+                    tested,
+                    name: "all changes together",
+                    them: true,
+                    failures: *failures,
+                    requests: *requests,
+                }
+                .fmt(f)?;
+            }
+            for Set { changes, tested } in sets {
+                Line {
+                    tested,
+                    name: &format!("{} together", list(changes)),
+                    them: true,
+                    failures: *failures,
+                    requests: *requests,
+                }
+                .fmt(f)?;
+            }
         }
+        self.last_line(f)
+    }
+}
 
-        writeln!(
-            f,
-            "With nothing undone, the same requests fail again ({}).",
-            Replays(*baseline)
-        )?;
-        for tested in results {
-            Line {
-                tested,
-                name: &tested.change,
-                them: false,
-                failures: *failures,
-                requests: *requests,
-            }
-            .fmt(f)?;
-        }
-        if let Some(tested) = together {
-            Line {
-                tested,
-                name: "all changes together",
-                them: true,
-                failures: *failures,
-                requests: *requests,
-            }
-            .fmt(f)?;
-        }
-        for Set { changes, tested } in sets {
-            Line {
-                tested,
-                name: &format!("{} together", list(changes)),
-                them: true,
-                failures: *failures,
-                requests: *requests,
-            }
-            .fmt(f)?;
-        }
-        match self.causes()[..] {
-            [] if self.unstable() => {
-                f.write_str("No cause is named, because the failure is unstable.")
-            }
-            [] if results.iter().any(|tested| tested.not_started.is_some()) => f.write_str(
-                "No change that could be tested fixes every failed request. \
-                 The cause may be a change that could not be tested.",
+impl Report {
+    /// The last line of the text form: the conclusion in words.
+    fn last_line(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let needed = &self.needed;
+        match self.conclusion() {
+            Conclusion::Cause => write!(f, "The cause is {}.", self.causes().concat()),
+            Conclusion::AnyOf => write!(
+                f,
+                "Undoing any one of these fixes every failed request: {}.",
+                self.causes().join(", ")
             ),
-            [] if !needed.is_empty() => write!(
+            Conclusion::Together => write!(
                 f,
                 "The cause is {} together: undoing {} fixes every failed request.",
                 list(needed),
@@ -348,12 +395,25 @@ impl fmt::Display for Report {
                     "all of them"
                 }
             ),
-            [] => f.write_str(self.no_single_cause()),
-            [cause] => write!(f, "The cause is {cause}."),
-            ref causes => write!(
-                f,
-                "Undoing any one of these fixes every failed request: {}.",
-                causes.join(", ")
+            Conclusion::Mismatch => f.write_str(
+                "A change can be tested only if every replay with nothing undone matches \
+             the recording.",
+            ),
+            Conclusion::Unstable => {
+                f.write_str("No cause is named, because the failure is unstable.")
+            }
+            Conclusion::Untested => f.write_str(
+                "No change that could be tested fixes every failed request. \
+             The cause may be a change that could not be tested.",
+            ),
+            Conclusion::NotListed => f.write_str(
+                "Undoing all the changes together fixes none of the failed requests either, \
+             so none of the listed changes caused them. The cause is not in the list, \
+             such as a change of data or of a service without an `old` command.",
+            ),
+            Conclusion::Unknown => f.write_str(
+                "No single change fixes every failed request. \
+             Several changes may cause the failure together, or the cause is not listed.",
             ),
         }
     }

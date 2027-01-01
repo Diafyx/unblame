@@ -21,6 +21,7 @@ mod check;
 mod config;
 mod copy;
 mod guard;
+mod json;
 mod judge;
 mod record;
 
@@ -49,7 +50,7 @@ with one change undone at a time.
 Usage:
   unblame check [--config <file>]
   unblame record [--config <file>] <recording> [-- <command>...]
-  unblame judge [--config <file>] [--replays <n>] <recording>
+  unblame judge [--config <file>] [--replays <n>] [--json] <recording>
 
 Commands:
   check   Start every service in the config file once, wait until each one
@@ -70,6 +71,8 @@ Options:
   -c, --config <file>   The config file [default: unblame.conf]
       --replays <n>     How many times judge runs each replay, from 1 to
                         100 [default: 3]
+      --json            Print the report of judge as one JSON object. The
+                        user guide describes its fields
   -h, --help            Show this help
   -V, --version         Show the version
 

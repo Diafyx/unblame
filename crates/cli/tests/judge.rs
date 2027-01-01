@@ -190,6 +190,51 @@ The cause is payment.
 }
 
 #[test]
+fn the_report_can_be_json() {
+    let test = Test::new("json");
+    let recording = test.record();
+    let config = test.config("demo.conf", &demo_conf());
+    let run = test.unblame(&["judge", "--json", "--config", &config, recording]);
+    run.assert(0, &[], &["Copy 12: the old version of shop"]);
+    // One line with the JSON, and nothing else.
+    let result = |change: &str, verdict: &str, fixed: u8| {
+        format!(
+            "{{\"change\":\"{change}\",\"verdict\":\"{verdict}\",\"fixed\":{fixed},\
+             \"new_problems\":0,\"replays\":3,\"unstable\":false,\"not_started\":null}}"
+        )
+    };
+    assert_eq!(
+        run.stdout(),
+        format!(
+            "{{\"version\":1,\"conclusion\":\"cause\",\"found\":true,\"causes\":[\"payment\"],\
+             \"needed\":[],\"requests\":6,\"failures\":2,\
+             \"baseline\":{{\"replays\":3,\"mismatches\":0}},\
+             \"changes\":[{},{},{}],\"together\":null,\"sets\":[],\
+             \"unstable\":false,\"timed_out\":false}}\n",
+            result("stock", "ruled_out", 0),
+            result("payment", "confirmed", 2),
+            result("shop", "ruled_out", 0),
+        )
+    );
+    // Without a cause, the exit code is the same as without --json.
+    let config = test.config(
+        "no-cause.conf",
+        &demo_conf().replace(
+            "old = unblame-demo payment v1",
+            "old = unblame-demo payment v2",
+        ),
+    );
+    let run = test.unblame(&["judge", "--json", "-c", &config, recording]);
+    run.assert(
+        3,
+        &["{\"version\":1,\"conclusion\":\"not_listed\",\"found\":false,\"causes\":[],"],
+        &[],
+    );
+    assert_eq!(run.stdout().lines().count(), 1, "{}", run.stdout());
+    test.assert_clean();
+}
+
+#[test]
 fn the_number_of_replays_can_be_set() {
     let test = Test::new("replays");
     let recording = test.record();
@@ -415,7 +460,7 @@ fn the_exit_codes_and_the_help() {
     test.unblame(&["judge", "--help"]).assert(
         0,
         &[
-            "unblame judge [--config <file>] [--replays <n>] <recording>",
+            "unblame judge [--config <file>] [--replays <n>] [--json] <recording>",
             "  0   Done, and no problem found. For judge: a cause was found",
             "  1   A problem with the config file, the recording or a service",
             "  2   A wrong command line",

@@ -190,6 +190,7 @@ Work is grouped into [milestones](https://github.com/Diafyx/unblame/milestones),
 3. **v0.1.0**: the first release. unblame finds the cause of a failure in your own HTTP services on one Linux machine.
 4. **v0.1.1**: a fix for output that is closed early.
 5. **v0.2.0**: work with more real services: services that do not speak HTTP, bodies up to 16 MiB, a `timeout` setting for slow services, and a cap on the memory that recording takes.
+6. **v0.3.0**: name causes that need more than one change undone, say when none of the changes is to blame, give a report that scripts can read, and run on any x86_64 Linux.
 
 Large pieces of work have an umbrella issue (label `umbrella`) with sub-issues.
 

@@ -6,6 +6,31 @@ This file changes only when a release is prepared. Each section becomes the note
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+unblame now names causes that need more than one change undone, says when none of the changes is to blame, and gives a report that scripts can read. The program on the releases page runs on any x86_64 Linux.
+
+### Added
+
+- When no single change fixes every failed request, `unblame judge` replays once more with every change undone together, and the report gets a line `all changes together: ...`. This runs only when there is more than one change, every change could be tested and the failure is stable (#73).
+- If undoing every change together fixes every failed request, `unblame judge` looks for the changes that must be undone together, and names them: "The cause is a and b together: undoing both fixes every failed request." It exits with 0, as it does when one change is the cause. Each set it tries gets a line in the report (#74).
+- If undoing every change together fixes none of the failed requests, the report says that none of the listed changes caused them, for example because the cause is a change of data. The exit code stays 3 (#73).
+- `unblame judge --json` prints the report as one JSON object on one line, for scripts. Nothing else goes to the normal output. The lines about the copies stay on the error output, and the exit codes are the same. The user guide describes every field (#75).
+
+### Changed
+
+- The program on the releases page carries its own C library (musl), so it runs on any x86_64 Linux. Before, it needed glibc 2.39 or newer (#72).
+- When a recorder cannot pass on a reply, the body of the `502 Bad Gateway` that the caller gets now begins with "unblame could not pass on a reply from the service:" and the reason. Before, it said that the service did not answer, even when the service did answer with a reply that could not be passed on, such as one that was too large (#71).
+
+### Known limits
+
+- Only HTTP/1.1 without TLS. Every connection carries one request and then closes.
+- The traffic of a service with `http = no` is not recorded or replayed.
+- When a failure needs more than one change undone, unblame names one set where every change is needed, but not always the smallest set. It looks for one only if undoing all the changes together fixes every failed request.
+- Calls that do not use the network, such as Unix sockets, are not blocked in a copy.
+- A recording holds everything the services send each other, and nothing is hidden. Record only test traffic.
+- The program on the releases page is only for x86_64 Linux.
+
 ## [0.2.0] - 2026-12-28
 
 unblame now works with more real systems: services that do not speak HTTP, larger messages and slow replies.
@@ -66,7 +91,8 @@ The first release. unblame finds which change broke your own HTTP services on on
 - A recording holds everything the services send each other, and nothing is hidden. Record only test traffic.
 - The program on the releases page runs on x86_64 Linux with glibc 2.39 or newer, such as Ubuntu 24.04.
 
-[Unreleased]: https://github.com/Diafyx/unblame/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Diafyx/unblame/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Diafyx/unblame/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Diafyx/unblame/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/Diafyx/unblame/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Diafyx/unblame/releases/tag/v0.1.0
